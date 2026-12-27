@@ -369,33 +369,67 @@ func (h *DockStateHub) onDockProcessExited(dockID string) {
 	h.mu.Lock()
 	st, existed := h.docks[dockID]
 	var accIDs []string
+	var pids []uint32
 	if existed && st != nil {
 		accIDs = append([]string(nil), st.AccountIDs...)
+		for _, sl := range st.Slots {
+			if sl.PID != 0 {
+				pids = append(pids, sl.PID)
+			}
+		}
 	}
 	delete(h.docks, dockID)
 	h.removeOrderLocked(dockID)
 	h.mu.Unlock()
 
 	// 若容器仍在活动表中（非合并/脱离主动关闭），说明用户从任务栏或 Alt+F4 关闭了容器，并发秒停容器内的游戏进程。
-	if existed && h.svc != nil && len(accIDs) > 0 {
-		h.stopInstancesParallel(accIDs)
+	if existed && (len(accIDs) > 0 || len(pids) > 0) {
+		win.Logf("[dock] 容器进程退出，联动关闭游戏 dock=%s accounts=%d pids=%d", dockID, len(accIDs), len(pids))
+		h.stopInstancesAndPIDsParallel(accIDs, pids)
 	}
 }
 
-func (h *DockStateHub) stopInstancesParallel(accIDs []string) {
-	if h.svc == nil || len(accIDs) == 0 {
-		return
-	}
-	var wg sync.WaitGroup
+func (h *DockStateHub) stopInstancesAndPIDsParallel(accIDs []string, fallbackPIDs []uint32) {
+	accSeen := make(map[string]bool, len(accIDs))
+	uniqAccs := make([]string, 0, len(accIDs))
 	for _, id := range accIDs {
-		if id == "" {
+		id = strings.TrimSpace(id)
+		if id != "" && !accSeen[id] {
+			accSeen[id] = true
+			uniqAccs = append(uniqAccs, id)
+		}
+	}
+
+	var wg sync.WaitGroup
+	if h.svc != nil {
+		for _, id := range uniqAccs {
+			wg.Add(1)
+			go func(accID string) {
+				defer wg.Done()
+				if err := h.svc.StopInstance(context.Background(), accID); err != nil {
+					win.Logf("[dock] 停止容器内实例失败 account=%s err=%v", accID, err)
+				}
+			}(id)
+		}
+	}
+	wg.Wait()
+
+	// 兜底：若某个槽位的 Sky.exe 因状态不同步未能通过实例表关闭，则按 PID 直接安全终止。
+	pidSeen := make(map[uint32]bool, len(fallbackPIDs))
+	for _, pid := range fallbackPIDs {
+		if pid == 0 || pidSeen[pid] {
 			continue
 		}
-		wg.Add(1)
-		go func(accID string) {
-			defer wg.Done()
-			_ = h.svc.StopInstance(context.Background(), accID)
-		}(id)
+		pidSeen[pid] = true
+		if win.IsProcessAlive(pid) {
+			wg.Add(1)
+			go func(p uint32) {
+				defer wg.Done()
+				if err := win.StopSkyProcess(p); err != nil {
+					win.Logf("[dock] 兜底终止容器游戏进程失败 pid=%d err=%v", p, err)
+				}
+			}(pid)
+		}
 	}
 	wg.Wait()
 }
@@ -882,9 +916,15 @@ func (h *DockStateHub) CloseDockGame(ctx context.Context, dockID, accountID stri
 
 // CloseDockRuntime 关闭指定活动容器（dockID 为空时关闭全部容器），stopGames 为 true 时一并停止容器内运行中的游戏实例。
 func (h *DockStateHub) CloseDockRuntime(ctx context.Context, dockID string, stopGames bool) error {
+	return h.CloseDockRuntimeWithFallback(ctx, dockID, stopGames, nil, nil)
+}
+
+// CloseDockRuntimeWithFallback 关闭指定活动容器，并合并前端上报的账号/PID 作为兜底清理目标。
+func (h *DockStateHub) CloseDockRuntimeWithFallback(ctx context.Context, dockID string, stopGames bool, fallbackAccIDs []string, fallbackPIDs []uint32) error {
 	dockID = strings.TrimSpace(dockID)
 	if dockID == "" {
 		var accIDs []string
+		var pids []uint32
 		if stopGames {
 			h.mu.RLock()
 			seen := make(map[string]bool)
@@ -895,26 +935,45 @@ func (h *DockStateHub) CloseDockRuntime(ctx context.Context, dockID string, stop
 						accIDs = append(accIDs, id)
 					}
 				}
+				for _, sl := range st.Slots {
+					if sl.PID != 0 {
+						pids = append(pids, sl.PID)
+					}
+				}
 			}
 			h.mu.RUnlock()
+			accIDs = append(accIDs, fallbackAccIDs...)
+			pids = append(pids, fallbackPIDs...)
 		}
 		h.CloseAll()
-		if stopGames && len(accIDs) > 0 {
-			h.stopInstancesParallel(accIDs)
+		if stopGames && (len(accIDs) > 0 || len(pids) > 0) {
+			win.Logf("[dock] 关闭全部容器并联动停游 accounts=%d pids=%d", len(accIDs), len(pids))
+			h.stopInstancesAndPIDsParallel(accIDs, pids)
 		}
 		return nil
 	}
 	h.mu.Lock()
 	sup := h.supervisor
 	var accIDs []string
+	var pids []uint32
 	if stopGames {
 		if st, ok := h.docks[dockID]; ok {
 			accIDs = append([]string(nil), st.AccountIDs...)
+			for _, sl := range st.Slots {
+				if sl.PID != 0 {
+					pids = append(pids, sl.PID)
+				}
+			}
 		}
+		accIDs = append(accIDs, fallbackAccIDs...)
+		pids = append(pids, fallbackPIDs...)
 	}
 	delete(h.docks, dockID)
 	h.removeOrderLocked(dockID)
 	h.mu.Unlock()
+	if stopGames {
+		win.Logf("[dock] 关闭容器 dock=%s stopGames=true accounts=%d pids=%d", dockID, len(accIDs), len(pids))
+	}
 	// 同时并发结束容器子进程与全部游戏进程树，容器与游戏在 0.1 秒内同步消失。
 	var wg sync.WaitGroup
 	if sup != nil {
@@ -924,11 +983,11 @@ func (h *DockStateHub) CloseDockRuntime(ctx context.Context, dockID string, stop
 			sup.CloseDock(dockID)
 		}()
 	}
-	if stopGames && len(accIDs) > 0 {
+	if stopGames && (len(accIDs) > 0 || len(pids) > 0) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			h.stopInstancesParallel(accIDs)
+			h.stopInstancesAndPIDsParallel(accIDs, pids)
 		}()
 	}
 	wg.Wait()

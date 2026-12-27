@@ -40,7 +40,7 @@ import {
   type VersionChangelog,
   type WallStatus
 } from "./api/client";
-import { useI18n, type LocaleCode } from "./i18n";
+import { isSupportedLocale, useI18n, type LocaleCode } from "./i18n";
 import { useToast } from "./composables/useToast";
 import { useMask } from "./composables/useMask";
 
@@ -142,7 +142,7 @@ async function refreshAll() {
     state.railWidth = cfg.rail_width || 264;
     state.maskEnabled = Boolean(cfg.mask_titles);
     setMask(state.maskEnabled);
-    if (cfg.locale === "en-US" || cfg.locale === "zh-CN") setLocale(cfg.locale);
+    if (isSupportedLocale(cfg.locale)) setLocale(cfg.locale);
     if (state.selectedAccountId !== "steam-current" && !accs.some((a) => a.id === state.selectedAccountId)) {
       state.selectedAccountId = "steam-current";
     }

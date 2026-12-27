@@ -77,11 +77,13 @@ func (s *WebDockSupervisor) LaunchDock(spec WebDockSpec) error {
 	go func(id string, c *exec.Cmd) {
 		_ = c.Wait()
 		s.mu.Lock()
-		if s.procs[id] == c {
+		wasCurrent := s.procs[id] == c
+		if wasCurrent {
 			delete(s.procs, id)
 		}
 		s.mu.Unlock()
-		if s.onExit != nil {
+		// 仅当前活跃句柄退出时才通知上层，避免同 ID 重启容器时旧进程退出误删新容器状态。
+		if wasCurrent && s.onExit != nil {
 			s.onExit(id)
 		}
 	}(spec.ID, cmd)

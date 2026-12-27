@@ -56,7 +56,7 @@ const emit = defineEmits<{
   (e: "open-update", payload: { latest: ReleaseLatest; changelogs: VersionChangelog[] }): void;
 }>();
 
-const { locale, t } = useI18n();
+const { locale, t, supportedLocales } = useI18n();
 const toast = useToast();
 const activeTab = ref<"general" | "data" | "about">("general");
 const confirmClear = ref(false);
@@ -804,9 +804,26 @@ const steamModeDesc = computed(() => {
 
                 <div class="srow">
                   <div class="srow-meta"><div class="srow-title">{{ t("app.language") }}</div></div>
-                  <div class="segs">
-                    <button type="button" :class="{ on: locale === 'zh-CN' }" @click="emit('change-locale', 'zh-CN')">简体中文</button>
-                    <button type="button" :class="{ on: locale === 'en-US' }" @click="emit('change-locale', 'en-US')">English</button>
+                  <!-- 语言列表由 i18n 注册表驱动：少量语言用分段按钮，语言增多后自动切换为下拉框 -->
+                  <div v-if="supportedLocales.length <= 3" class="segs">
+                    <button
+                      v-for="opt in supportedLocales"
+                      :key="opt.value"
+                      type="button"
+                      :class="{ on: locale === opt.value }"
+                      @click="emit('change-locale', opt.value)"
+                    >
+                      {{ opt.label }}
+                    </button>
+                  </div>
+                  <div v-else class="srow-ctrl">
+                    <select
+                      class="ctrl-sel"
+                      :value="locale"
+                      @change="(e) => emit('change-locale', (e.target as HTMLSelectElement).value)"
+                    >
+                      <option v-for="opt in supportedLocales" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                    </select>
                   </div>
                 </div>
               </div>

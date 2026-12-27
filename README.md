@@ -1,38 +1,61 @@
-# Sky Launcher（光遇国际服多渠道启动器）
+# Sky Launcher
 
-面向 *Sky: Children of the Light*（国际服 / TGC Live）的轻量多渠道启动器。支持**当前 Steam 账号原生启动**与 **7 个非 Steam 手机渠道直登**（支持智能自动双模 / 脱 Steam 模式与混搭同时冷启动），采用 **Go (`CGO_ENABLED=0`) + Vue 3 + TypeScript + Vite + Naive UI** 单可执行文件架构。
+**English** | [简体中文](README.zh-CN.md)
 
-## 目录结构
+<!-- More languages can be added here as README.<locale>.md (e.g. README.ja-JP.md, README.ko-KR.md) -->
 
-| 路径 | 职责 |
+A lightweight multi-account & multi-instance launcher for **Sky: Children of the Light** (Global / TGC Live on Windows).
+
+It supports both **native Steam launch** and **direct login across 7 non-Steam mobile channels** (with smart auto dual-mode / Steam-free mode and mixed concurrent cold-starts), packaged as a single executable built with **Go (`CGO_ENABLED=0`) + Vue 3 + TypeScript + Vite + Naive UI**.
+
+## Key Features
+
+- **Multi-Channel Global Auth**: Sign in via official TGC Web OAuth across Google, Apple, Facebook, Nintendo, PlayStation, Twitch, Huawei, plus native current Steam account. Supports binding multiple channels to the same Sky account with automatic failover.
+- **Multi-Instance & Multi-Container Docking**: Launch groups with free-window rect capture/restore, lightweight WebView2 multi-container docking (split, merge, custom layouts, focus auto-swap), fullscreen mode, and a live DWM monitoring wall.
+- **Zero-Touch Isolation**: Runs each instance from an NTFS hard-link mirror without ever modifying the original Steam game directory.
+- **Portable Backup & Self-Update**: Portable `.zip` export/import (DPAPI re-encryption), desktop `.lnk` shortcuts with single-instance forwarding, offline Sigstore provenance verification, and in-app atomic self-update.
+- **Extensible Internationalization (i18n)**: Built-in English and Simplified Chinese UI, with a registry-driven locale architecture ready for additional languages.
+
+## Repository Structure
+
+| Path | Responsibility |
 |---|---|
-| `cmd/sky-launcher/` | 唯一程序入口与角色路由 |
-| `internal/core/` | 应用生命周期与极薄业务编排 |
-| `internal/auth/` | 国际服 Web OAuth 多渠道认证契约 |
-| `internal/runtime/` | 隔离镜像、无 Steam 运行时与实例启动契约 |
-| `internal/tunnel/` | 加速隧道抽象契约（默认 `Noop`，可插拔扩展） |
-| `internal/feature/` | 可选特性模块（`dock` / `wall` / `updater`，均支持独立摘除） |
-| `internal/platform/win/` | 纯 Win32 系统能力封装（零反向依赖） |
-| `internal/i18n/` | 后端嵌入式多语言字典与回退翻译（零反向依赖） |
-| `internal/ui/` | 本地 HTTP 服务与 `go:embed` 前端挂载点 |
-| `web/` | Vue 3 + TypeScript + Naive UI 前端工程 |
-| `scripts/` | 统一构建（`build.ps1`）与仓库门禁（`check-repo.ps1`） |
-| `docs/` | 公开开发者与用户文档 |
+| `cmd/sky-launcher/` | Single application entry point and subprocess role routing |
+| `internal/core/` | Application lifecycle and thin business orchestration |
+| `internal/auth/` | Global TGC Web OAuth multi-channel auth contracts |
+| `internal/runtime/` | Hard-link mirror isolation, Steam-free runtime, and instance launch |
+| `internal/tunnel/` | Pluggable acceleration tunnel abstraction (defaults to `Noop`) |
+| `internal/platform/win/` | Pure Win32 & WebView2 system wrappers (zero internal reverse dependencies) |
+| `internal/i18n/` | Embedded backend locale catalogs and BCP 47 fallback translator |
+| `internal/release/` | Release update checks, Sigstore bundle verification, and self-update |
+| `internal/ui/` | Local HTTP control-plane API and `go:embed` frontend assets |
+| `web/` | Vue 3 + TypeScript + Naive UI frontend console & dock container UI |
+| `scripts/` | Unified build (`build.ps1`), repo gate (`check-repo.ps1`), and docgen (`gen-docs.ps1`) |
+| `docs/` | Public developer and module documentation |
 
-## 构建与校验
+## Build & Verification
 
 ```powershell
-# 一键生成公开模块清单与本地索引
+# Regenerate public module list and local code index
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/gen-docs.ps1
 
-# 安装本地 Git 钩子与排除规则
+# Install local Git hooks and exclude rules
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install-hooks.ps1
 
-# 执行全部门禁（架构依赖、文件规模、隐私与单测）
+# Run full repository checks (architecture DAG, i18n key parity, privacy scan, CGO_ENABLED=0 tests)
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/check-repo.ps1 -Mode full
 
-# 构建单文件 exe（产物输出至 build/sky-launcher.exe）
+# Build single-file executable (output: build/sky-launcher.exe)
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1
 ```
 
-> 仅调试后端且暂不重编前端时，可加 `-SkipWeb`。
+> Pass `-SkipWeb` when debugging Go backend changes without rebuilding the frontend.
+
+## Adding More Languages
+
+Sky Launcher is structured to scale cleanly to additional languages:
+
+1. **Documentation**: Add `README.<locale>.md` (for example `README.ja-JP.md`) and link it in the language bar at the top of `README.md`.
+2. **Backend (`internal/i18n/locales/`)**: Add `<locale>.json` with the exact same keys as `en-US.json` / `zh-CN.json` (embedded and matched automatically).
+3. **Frontend (`web/src/i18n/`)**: Add `locales/<locale>.json` and register one entry (native label + Naive UI locale pack) in `web/src/i18n/index.ts`. The in-app language picker adapts automatically (segmented buttons for ≤ 3 languages, dropdown selector for 4+).
+4. **Verify**: Run `scripts/check-repo.ps1 -Mode full` to ensure 100% key parity across all locales.

@@ -4,6 +4,7 @@ package win
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"unsafe"
 
@@ -199,4 +200,16 @@ func StopProcess(pid uint32) error {
 		return nil
 	}
 	return killTree(pid)
+}
+
+// StopSkyProcess 仅当目标 PID 对应进程确认为 Sky.exe 时才终止其进程树，用作兜底清理防 PID 复用误杀。
+func StopSkyProcess(pid uint32) error {
+	if pid == 0 || !IsProcessAlive(pid) {
+		return nil
+	}
+	img := strings.ToLower(filepath.Base(queryProcessImagePath(pid)))
+	if img != "sky.exe" {
+		return nil
+	}
+	return StopProcess(pid)
 }

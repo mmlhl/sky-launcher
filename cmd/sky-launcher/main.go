@@ -220,7 +220,7 @@ func main() {
 
 	cfg, _ := svc.GetConfig()
 	trayShow, trayQuit := "显示 Sky Launcher", "退出 Sky Launcher"
-	if cfg.Locale == "en-US" {
+	if cfg.Locale != "" && !strings.HasPrefix(strings.ToLower(cfg.Locale), "zh") {
 		trayShow, trayQuit = "Show Sky Launcher", "Quit Sky Launcher"
 	}
 	err = win.RunDesktopWindowWithOptions(win.DesktopWindowOptions{
@@ -510,8 +510,10 @@ func buildUIHandler(svc *core.Service, tun tunnel.Provider, onAgreementAccepted 
 		},
 		CloseDockState: func(c context.Context, raw json.RawMessage) error {
 			var req struct {
-				DockID    string `json:"dock_id"`
-				StopGames *bool  `json:"stop_games"`
+				DockID     string   `json:"dock_id"`
+				StopGames  *bool    `json:"stop_games"`
+				AccountIDs []string `json:"account_ids"`
+				PIDs       []uint32 `json:"pids"`
 			}
 			if err := json.Unmarshal(raw, &req); err != nil {
 				return err
@@ -520,7 +522,7 @@ func buildUIHandler(svc *core.Service, tun tunnel.Provider, onAgreementAccepted 
 			if req.StopGames != nil {
 				stopGames = *req.StopGames
 			}
-			return svc.DockHub().CloseDockRuntime(c, req.DockID, stopGames)
+			return svc.DockHub().CloseDockRuntimeWithFallback(c, req.DockID, stopGames, req.AccountIDs, req.PIDs)
 		},
 	})
 }

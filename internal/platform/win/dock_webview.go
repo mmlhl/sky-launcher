@@ -1443,11 +1443,34 @@ func (rt *dockHostRuntime) releaseAllTracked() {
 	}
 }
 
-func (rt *dockHostRuntime) closeDockHost() {
+func (rt *dockHostRuntime) closeDockHost(stopGames bool) {
 	if !rt.closeRequested.CompareAndSwap(false, true) {
 		return
 	}
+	var pids []uint32
+	if stopGames {
+		rt.mu.Lock()
+		seen := make(map[uint32]bool, len(rt.slots))
+		for _, sl := range rt.slots {
+			if sl.pid != 0 && !seen[sl.pid] {
+				seen[sl.pid] = true
+				pids = append(pids, sl.pid)
+			}
+		}
+		rt.mu.Unlock()
+	}
 	rt.releaseAllTracked()
+	if stopGames && len(pids) > 0 {
+		var wg sync.WaitGroup
+		for _, pid := range pids {
+			wg.Add(1)
+			go func(p uint32) {
+				defer wg.Done()
+				_ = StopSkyProcess(p)
+			}(pid)
+		}
+		wg.Wait()
+	}
 	rt.mu.Lock()
 	hwnd := rt.hwnd
 	wv := rt.wv
@@ -1853,7 +1876,10 @@ func RunDockWebView(opts WebDockOptions) error {
 		return rt.getWindowRectInfo()
 	})
 	_ = wv.Bind("__dockClose", func() {
-		rt.closeDockHost()
+		rt.closeDockHost(false)
+	})
+	_ = wv.Bind("__dockCloseWithGames", func() {
+		rt.closeDockHost(true)
 	})
 
 	wv.Navigate(opts.TargetURL)

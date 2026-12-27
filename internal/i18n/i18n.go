@@ -52,25 +52,25 @@ func SupportedLocales() []string {
 	return out
 }
 
-// NormalizeLocale 将传入语言标签（如 Accept-Language）规范化为受支持的语言标识。
+// NormalizeLocale 将传入语言标签（如 Accept-Language 或 BCP 47）规范化为受支持的语言标识。
+// 优先精确匹配，其次按主语种前缀（如 zh-TW/en-GB/ja）匹配已加载词典，均未命中时回退 DefaultLocale。
 func NormalizeLocale(tag string) string {
 	clean := strings.TrimSpace(strings.Split(tag, ",")[0])
 	clean = strings.Split(clean, ";")[0]
-	low := strings.ToLower(strings.TrimSpace(clean))
+	low := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(clean, "_", "-")))
 	if low == "" {
 		return DefaultLocale
 	}
-	for k := range catalogs {
+	supported := SupportedLocales()
+	for _, k := range supported {
 		if strings.ToLower(k) == low {
 			return k
 		}
 	}
-	if strings.HasPrefix(low, "zh") {
-		return "zh-CN"
-	}
-	if strings.HasPrefix(low, "en") {
-		if _, ok := catalogs["en-US"]; ok {
-			return "en-US"
+	primary := strings.Split(low, "-")[0]
+	for _, k := range supported {
+		if strings.Split(strings.ToLower(k), "-")[0] == primary {
+			return k
 		}
 	}
 	return DefaultLocale

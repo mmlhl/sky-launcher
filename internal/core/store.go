@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"sky-launcher/internal/auth"
+	"sky-launcher/internal/i18n"
 	"sky-launcher/internal/platform/win"
 	"sky-launcher/internal/release"
 )
@@ -384,8 +385,8 @@ func (s *Store) normalizeAndEnrichConfig(cfg *Config) {
 	} else if cfg.IdleTrimSec > 600 {
 		cfg.IdleTrimSec = 600
 	}
-	if cfg.Locale != "en-US" {
-		cfg.Locale = "zh-CN"
+	if strings.TrimSpace(cfg.Locale) != "" {
+		cfg.Locale = i18n.NormalizeLocale(cfg.Locale)
 	}
 	cfg.GameValid = win.ValidateGameDir(cfg.GameDir)
 	st := win.DetectSteamStatus()

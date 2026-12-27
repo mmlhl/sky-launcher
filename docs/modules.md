@@ -6,7 +6,7 @@
 |---|---|---|
 | `cmd/sky-launcher` | - | `internal/auth`, `internal/core`, `internal/i18n`, `internal/netdns`, `internal/platform/win`, `internal/release`, `internal/runtime`, `internal/tunnel`, `internal/ui` |
 | `internal/auth` | auth 定义光遇国际服多渠道认证与票据获取抽象契约。 约束：禁止依赖 core、runtime、ui 或 feature/*。 | `internal/platform/win` |
-| `internal/core` | core 提供极薄的应用生命周期与模块编排能力。 约束：core 只通过接口协调 auth、runtime、tunnel 与可选 feature，不得包含具体协议或 Win32 细节。 | `internal/auth`, `internal/platform/win`, `internal/release`, `internal/runtime`, `internal/tunnel` |
+| `internal/core` | core 提供极薄的应用生命周期与模块编排能力。 约束：core 只通过接口协调 auth、runtime、tunnel 与可选 feature，不得包含具体协议或 Win32 细节。 | `internal/auth`, `internal/i18n`, `internal/platform/win`, `internal/release`, `internal/runtime`, `internal/tunnel` |
 | `internal/i18n` | i18n 提供后端多语言文案加载、语言规范化与回退翻译能力。 约束：零内部包依赖（严禁导入任何 sky-launcher/internal/*）。 | 无 |
 | `internal/netdns` | - | 无 |
 | `internal/platform/win` | win 提供纯 Win32 系统调用封装（窗口、DPAPI、DPI、CPU 亲和性、WebView2 宿主）。 约束：严禁导入任何 sky-launcher/internal/* 包，保持纯底层系统能力边界。 | 无 |

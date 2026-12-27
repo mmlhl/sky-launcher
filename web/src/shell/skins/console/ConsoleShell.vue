@@ -29,7 +29,7 @@ const emit = defineEmits<{
   (e: "change-locale", locale: LocaleCode): void;
 }>();
 
-const { locale, t } = useI18n();
+const { locale, t, nextLocale, localeLabel } = useI18n();
 const railWidth = ref(props.state.railWidth >= 220 ? props.state.railWidth : 264);
 const dragging = ref(false);
 let cleanupDivider: (() => void) | undefined;
@@ -97,7 +97,7 @@ function selectRunning() {
   emit("set-checked", allIds.value.filter((id) => runningSet.value.has(id)));
 }
 function toggleLocale() {
-  emit("change-locale", locale.value === "zh-CN" ? "en-US" : "zh-CN");
+  emit("change-locale", nextLocale(locale.value));
 }
 </script>
 
@@ -131,7 +131,7 @@ function toggleLocale() {
       </button>
       <button
         class="rico bottom"
-        :title="locale === 'zh-CN' ? 'English' : '简体中文'"
+        :title="localeLabel(nextLocale(locale))"
         @click="toggleLocale"
       >
         <Languages />

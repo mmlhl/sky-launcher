@@ -275,7 +275,7 @@ func (s *Service) stopClientByPID(pid uint32) {
 
 func (s *Service) saveGroupFromWall(asNew bool, expectedID string) (string, error) {
 	cfg, _ := s.store.LoadConfig()
-	en := cfg.Locale == "en-US"
+	en := cfg.Locale != "" && !strings.HasPrefix(strings.ToLower(cfg.Locale), "zh")
 
 	captured, err := s.CaptureRunningRects()
 	if err != nil {

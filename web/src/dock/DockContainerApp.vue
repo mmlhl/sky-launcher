@@ -71,6 +71,7 @@ declare global {
     __dockSetCover?: (on: boolean) => void;
     __dockSyncSlots?: (cssW: number, cssH: number, slots: DockSlotSyncPayload[]) => void;
     __dockClose?: () => void;
+    __dockCloseWithGames?: () => void;
     __dockFocusGame?: (pid: number) => void;
     __dockFocusSlot?: (pid: number, key: string) => void;
     __dockSetSnapshots?: (map: Record<string, string>) => void;
@@ -492,13 +493,23 @@ async function closeDock() {
   if (closing.value) return;
   closing.value = true;
   setMergeMenu(false);
+  const accountIds = (dockState.value?.slots || []).map((s) => s.account_id).filter(Boolean);
+  const pids = (dockState.value?.slots || []).map((s) => s.pid).filter((p): p is number => typeof p === "number" && p > 0);
+  let apiSucceeded = false;
   try {
     await apiPost("/api/dock/close", {
       dock_id: currentDockId.value,
-      stop_games: true
+      stop_games: true,
+      account_ids: accountIds,
+      pids
     });
+    apiSucceeded = true;
   } catch {
-    // 容器关闭即使网络已断开也继续销毁本地宿主窗
+    // 后端不可达或请求中断时，交给本地宿主兜底终止容器内纳管的游戏进程
+  }
+  if (!apiSucceeded && typeof window.__dockCloseWithGames === "function") {
+    window.__dockCloseWithGames();
+    return;
   }
   window.__dockClose?.();
 }
