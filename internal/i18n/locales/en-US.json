@@ -1,0 +1,9 @@
+{
+  "app.name": "Sky Launcher",
+  "app.ready": "Service ready",
+  "tunnel.noop.detail": "Direct connection",
+  "err.internal": "Internal error",
+  "err.game_dir_invalid": "Invalid game directory, please configure or detect Sky.exe first",
+  "err.steam_not_running": "Steam client is not running",
+  "err.instance_running": "Game instances are still running"
+}

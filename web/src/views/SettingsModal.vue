@@ -1,0 +1,1211 @@
+<!-- @summary 1:1 复刻国服 SettingsPanel 居中毛玻璃双栏设置弹层（游戏与多开 / 数据与诊断） -->
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  FileText,
+  FolderOpen,
+  HardDrive,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+  X
+} from "lucide-vue-next";
+import {
+  createLauncherShortcut,
+  exportBackup,
+  factoryReset,
+  getProvenance,
+  getStorageStats,
+  importBackup,
+  openExternalUrl,
+  releaseCheck,
+  type AppConfig,
+  type ProvenanceView,
+  type ReleaseLatest,
+  type StorageStats,
+  type VersionChangelog
+} from "../api/client";
+import { useI18n, type LocaleCode } from "../i18n";
+import { useToast } from "../composables/useToast";
+
+const props = defineProps<{
+  show: boolean;
+  config: AppConfig | null;
+  busy: boolean;
+}>();
+
+const emit = defineEmits<{
+  (e: "update:show", v: boolean): void;
+  (e: "save-patch", patch: Partial<AppConfig>): void;
+  (e: "detect"): void;
+  (e: "pick-folder", field: "game_dir" | "mirror_root"): void;
+  (e: "open-logs"): void;
+  (e: "clear-cache"): void;
+  (e: "change-locale", loc: LocaleCode): void;
+  (e: "data-changed"): void;
+  (e: "open-agreement"): void;
+  (e: "open-update", payload: { latest: ReleaseLatest; changelogs: VersionChangelog[] }): void;
+}>();
+
+const { locale, t } = useI18n();
+const toast = useToast();
+const activeTab = ref<"general" | "data" | "about">("general");
+const confirmClear = ref(false);
+const confirmReset = ref(false);
+const pendingClearRefresh = ref(false);
+const storageStats = ref<StorageStats | null>(null);
+const storageLoading = ref(false);
+const provenanceView = ref<ProvenanceView | null>(null);
+const provenanceLoading = ref(false);
+const checkingUpdate = ref(false);
+const copiedSha = ref(false);
+let copiedShaTimer: number | undefined;
+const exporting = ref(false);
+const importing = ref(false);
+const creatingShortcut = ref(false);
+const resetting = ref(false);
+const proxyDraft = ref("");
+const minWDraft = ref(320);
+const minHDraft = ref(180);
+const mouseMinDraft = ref(10);
+const idleCpuDraft = ref(0);
+const idleTrimDraft = ref(0);
+
+// 打开弹层或配置刷新时同步登录代理、小窗最小尺寸与守护节能参数草稿
+watch(
+  () =>
+    [
+      props.show,
+      props.config?.oauth_proxy,
+      props.config?.small_window_min_w,
+      props.config?.small_window_min_h,
+      props.config?.mouse_arbiter_min,
+      props.config?.idle_cpu_cap,
+      props.config?.idle_trim_sec
+    ] as const,
+  ([, val, minW, minH, mouseMin, cpuCap, trimSec]) => {
+    proxyDraft.value = val || "";
+    minWDraft.value = minW && minW > 0 ? minW : 320;
+    minHDraft.value = minH && minH > 0 ? minH : 180;
+    mouseMinDraft.value = mouseMin && mouseMin > 0 ? clampInt(mouseMin, 1, 60, 10) : 10;
+    idleCpuDraft.value = cpuCap && cpuCap > 0 ? clampInt(cpuCap, 15, 100, 35) : 0;
+    idleTrimDraft.value = trimSec && trimSec > 0 ? clampInt(trimSec, 30, 600, 120) : 0;
+  },
+  { immediate: true }
+);
+
+function normalizeDefaultLayoutMode(mode?: string): "tile" | "focus" | "cascade" | "fullscreen" {
+  const m = (mode || "").trim().toLowerCase();
+  if (m === "fullscreen") return "fullscreen";
+  if (m === "focus" || m === "master" || m === "auto" || m === "lshape") return "focus";
+  if (m === "cascade" || m.startsWith("cascade:")) return "cascade";
+  return "tile";
+}
+
+function clampInt(val: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+function commitMinSize() {
+  const w = clampInt(minWDraft.value, 120, 1024, 320);
+  const h = clampInt(minHDraft.value, 68, 720, 180);
+  minWDraft.value = w;
+  minHDraft.value = h;
+  emit("save-patch", { small_window_min_w: w, small_window_min_h: h });
+}
+
+function commitMouseArbiterMin() {
+  const mins = clampInt(mouseMinDraft.value, 1, 60, 10);
+  mouseMinDraft.value = mins;
+  emit("save-patch", { mouse_arbiter_min: mins });
+}
+
+function commitIdlePowerParams() {
+  const rawCpu = Number(idleCpuDraft.value);
+  const cpu = !Number.isFinite(rawCpu) || rawCpu <= 0 ? 0 : clampInt(rawCpu, 15, 100, 35);
+  const rawTrim = Number(idleTrimDraft.value);
+  const trim = !Number.isFinite(rawTrim) || rawTrim <= 0 ? 0 : clampInt(rawTrim, 30, 600, 120);
+  idleCpuDraft.value = cpu;
+  idleTrimDraft.value = trim;
+  emit("save-patch", { idle_cpu_cap: cpu, idle_trim_sec: trim });
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+async function loadStorageStats() {
+  if (storageLoading.value) return;
+  storageLoading.value = true;
+  try {
+    storageStats.value = await getStorageStats();
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    storageLoading.value = false;
+  }
+}
+
+async function loadProvenance(refresh = false) {
+  if (provenanceLoading.value) return;
+  provenanceLoading.value = true;
+  try {
+    provenanceView.value = await getProvenance(refresh);
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    provenanceLoading.value = false;
+  }
+}
+
+watch(
+  () => [props.show, activeTab.value] as const,
+  ([show, tab]) => {
+    if (show && tab === "data") {
+      void loadStorageStats();
+    } else if (show && tab === "about") {
+      void loadProvenance(false);
+    }
+  },
+  { immediate: true }
+);
+
+async function onCheckUpdate() {
+  if (checkingUpdate.value) return;
+  checkingUpdate.value = true;
+  try {
+    const res = await releaseCheck(props.config?.app_build || 0);
+    if (res.has_update && res.latest) {
+      toast.info(t("about.hasUpdateToast", { version: res.latest.version, build: res.latest.build }));
+      close();
+      emit("open-update", {
+        latest: res.latest,
+        changelogs: res.changelogs || []
+      });
+    } else {
+      toast.success(t("about.upToDate"));
+    }
+  } catch (err) {
+    const errMsg = (err as Error).message || String(err);
+    const prefix = t("about.checkFailed", { error: errMsg, msg: errMsg, message: errMsg, reason: errMsg });
+    toast.error(prefix.includes(errMsg) ? prefix : `${prefix}: ${errMsg}`);
+  } finally {
+    checkingUpdate.value = false;
+  }
+}
+
+async function copySha256(sha: string) {
+  if (!sha) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(sha);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = sha;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    copiedSha.value = true;
+    if (copiedShaTimer !== undefined) window.clearTimeout(copiedShaTimer);
+    copiedShaTimer = window.setTimeout(() => {
+      copiedSha.value = false;
+      copiedShaTimer = undefined;
+    }, 1800);
+  } catch (err) {
+    toast.error((err as Error).message);
+  }
+}
+
+async function onOpenExternal(url: string) {
+  if (!url) return;
+  try {
+    await openExternalUrl(url);
+  } catch (err) {
+    toast.error((err as Error).message);
+  }
+}
+
+watch(
+  () => props.busy,
+  (isBusy) => {
+    if (!isBusy && pendingClearRefresh.value) {
+      pendingClearRefresh.value = false;
+      void loadStorageStats();
+    }
+  }
+);
+
+function onConfirmClearCache() {
+  confirmClear.value = false;
+  pendingClearRefresh.value = true;
+  emit("clear-cache");
+}
+
+async function onExportBackup() {
+  if (exporting.value || importing.value) return;
+  exporting.value = true;
+  try {
+    const res = await exportBackup();
+    if (res.cancelled) {
+      toast.info(t("backup.cancelled"));
+      return;
+    }
+    toast.success(
+      t("backup.exportOk", {
+        accounts: res.accounts,
+        groups: res.groups,
+        tokens: res.tokens,
+        profiles: res.profiles,
+        path: res.path || ""
+      })
+    );
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    exporting.value = false;
+  }
+}
+
+async function onImportBackup() {
+  if (exporting.value || importing.value) return;
+  importing.value = true;
+  try {
+    const res = await importBackup();
+    if (res.cancelled) {
+      toast.info(t("backup.cancelled"));
+      return;
+    }
+    toast.success(
+      t("backup.importOk", {
+        accounts: res.accounts,
+        groups: res.groups,
+        tokens: res.tokens,
+        profiles: res.profiles,
+        path: res.path || ""
+      })
+    );
+    emit("data-changed");
+    void loadStorageStats();
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    importing.value = false;
+  }
+}
+
+async function onCreateLauncherShortcut() {
+  if (creatingShortcut.value) return;
+  creatingShortcut.value = true;
+  try {
+    const res = await createLauncherShortcut();
+    toast.success(t("shortcut.createdOk", { name: res.name, path: res.path }));
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    creatingShortcut.value = false;
+  }
+}
+
+async function onFactoryReset() {
+  if (resetting.value) return;
+  resetting.value = true;
+  try {
+    await factoryReset();
+    confirmReset.value = false;
+    toast.success(t("reset.doneOk"));
+    emit("data-changed");
+    close();
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    resetting.value = false;
+  }
+}
+
+function close() {
+  confirmClear.value = false;
+  confirmReset.value = false;
+  emit("update:show", false);
+}
+
+function onEsc(e: KeyboardEvent) {
+  if (props.show && e.key === "Escape") close();
+}
+
+onMounted(() => window.addEventListener("keydown", onEsc));
+onUnmounted(() => {
+  window.removeEventListener("keydown", onEsc);
+  if (copiedShaTimer !== undefined) window.clearTimeout(copiedShaTimer);
+});
+
+const displayVersion = computed(() => {
+  const raw = provenanceView.value?.version || props.config?.app_version || "0.1.0";
+  return raw.replace(/^v/i, "");
+});
+
+const isDevBuild = computed(() =>
+  Boolean(provenanceView.value?.is_dev_build ?? props.config?.is_dev_build)
+);
+
+const displayBuild = computed(() => {
+  const num = provenanceView.value?.build ?? props.config?.app_build ?? 0;
+  const raw = provenanceView.value?.build_raw || props.config?.app_build_raw || "";
+  if (num > 0) return `#${num}`;
+  return raw && raw !== "0" ? raw : t("about.devBadge");
+});
+
+const displayBuildTime = computed(
+  () => provenanceView.value?.build_time || props.config?.app_build_time || "—"
+);
+
+const displayGoVersion = computed(() => provenanceView.value?.go_version || "—");
+
+const provenanceStatus = computed(
+  () => provenanceView.value?.provenance?.status || (isDevBuild.value ? "dev" : "unverified")
+);
+
+const provenanceBadgeClass = computed(() => {
+  switch (provenanceStatus.value) {
+    case "verified":
+      return "prov-verified";
+    case "dev":
+      return "prov-dev";
+    case "disabled":
+      return "prov-disabled";
+    case "mismatch":
+      return "prov-mismatch";
+    default:
+      return "prov-unverified";
+  }
+});
+
+const provenanceStatusLabel = computed(() => {
+  switch (provenanceStatus.value) {
+    case "verified":
+      return t("about.statusVerified");
+    case "dev":
+      return t("about.statusDev");
+    case "disabled":
+      return t("about.statusDisabled");
+    case "mismatch":
+      return t("about.statusMismatch");
+    default:
+      return t("about.statusUnverified");
+  }
+});
+
+const provSha256 = computed(() => provenanceView.value?.provenance?.sha256 || "");
+
+const shortSha256 = computed(() => {
+  const sha = provSha256.value;
+  if (!sha) return "—";
+  if (sha.length <= 24) return sha;
+  return `${sha.slice(0, 12)}…${sha.slice(-10)}`;
+});
+
+const provCommitSha = computed(() => provenanceView.value?.provenance?.commit_sha || "");
+
+const shortCommitSha = computed(() => {
+  const sha = provCommitSha.value;
+  if (!sha) return "—";
+  return sha.slice(0, 10);
+});
+
+const trustedRepo = computed(() =>
+  (
+    provenanceView.value?.provenance?.repo ||
+    provenanceView.value?.trusted_repo ||
+    props.config?.trusted_repo ||
+    ""
+  ).trim()
+);
+
+const githubRepoUrl = computed(() => {
+  const repo = (provenanceView.value?.trusted_repo || props.config?.trusted_repo || "").trim();
+  return repo ? `https://github.com/${repo}` : "";
+});
+
+const githubReleasesUrl = computed(() => {
+  const url = (provenanceView.value?.github_url || props.config?.github_url || "").trim();
+  if (url) return url;
+  return githubRepoUrl.value ? `${githubRepoUrl.value}/releases` : "";
+});
+
+const steamStateText = computed(() => {
+  if (!props.config?.steam_running) return t("steam.statusStopped");
+  if (!props.config?.steam_logged_in) return t("steam.statusRunningNoUser");
+  return t("steam.statusLoggedIn");
+});
+
+const steamModeDesc = computed(() => {
+  const m = props.config?.steam_mode || "auto";
+  if (m === "native") return t("settings.steamModeNative");
+  if (m === "stub") return t("settings.steamModeStub");
+  return t("settings.steamModeAuto");
+});
+</script>
+
+<template>
+  <div v-if="show" class="mask" @click.self="close">
+    <div class="modal" role="dialog" aria-modal="true">
+      <header class="mhead">
+        <div class="mhead-title">
+          <b>{{ t("nav.settings") }}</b>
+          <span class="mhead-sub">{{ t("settings.subtitle") }}</span>
+        </div>
+        <button type="button" class="mclose" @click="close"><X :size="16" /></button>
+      </header>
+
+      <div class="body">
+        <nav class="nav-rail">
+          <button type="button" class="nav-item" :class="{ active: activeTab === 'general' }" @click="activeTab = 'general'">
+            <SlidersHorizontal :size="15" /><span>{{ t("settings.tabGame") }}</span>
+          </button>
+          <button type="button" class="nav-item" :class="{ active: activeTab === 'data' }" @click="activeTab = 'data'">
+            <HardDrive :size="15" /><span>{{ t("settings.tabData") }}</span>
+          </button>
+          <button type="button" class="nav-item" :class="{ active: activeTab === 'about' }" @click="activeTab = 'about'">
+            <ShieldCheck :size="15" /><span>{{ t("about.tab") }}</span>
+          </button>
+        </nav>
+
+        <main class="content-pane">
+          <template v-if="activeTab === 'general'">
+            <section class="card-group">
+              <h3 class="card-title">{{ t("settings.gameGroup") }}</h3>
+              <div class="card">
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">
+                      <span>{{ t("settings.gameDir") }}</span>
+                      <span class="pill" :class="config?.game_valid ? 'ok' : 'exp'">
+                        {{ config?.game_valid ? t("overview.gameValid") : t("steam.statusStopped") }}
+                      </span>
+                    </div>
+                    <div class="srow-desc">
+                      <span class="mono-pill ellipsis" :title="config?.game_dir">{{ config?.game_dir || "—" }}</span>
+                    </div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button type="button" class="ctrl-btn" :disabled="busy" @click="emit('pick-folder', 'game_dir')">
+                      <FolderOpen :size="13" /><span>{{ t("settings.browse") }}</span>
+                    </button>
+                    <button type="button" class="ctrl-btn" :disabled="busy" @click="emit('detect')">
+                      <Search :size="13" /><span>{{ t("settings.autoDetect") }}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.mirrorRoot") }}</div>
+                    <div class="srow-desc">{{ t("settings.mirrorRootDesc") }}</div>
+                    <div class="srow-desc">
+                      <span class="mono-pill ellipsis" :title="config?.mirror_root">{{ config?.mirror_root || "—" }}</span>
+                    </div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button type="button" class="ctrl-btn" :disabled="busy" @click="emit('pick-folder', 'mirror_root')">
+                      <FolderOpen :size="13" /><span>{{ t("settings.browse") }}</span>
+                    </button>
+                  </div>
+                </div>
+                <div v-if="config && !config.same_drive_ok" class="warn-banner">
+                  <AlertTriangle :size="14" /><span>{{ t("settings.sameDriveWarn") }}</span>
+                </div>
+              </div>
+            </section>
+
+            <section class="card-group">
+              <h3 class="card-title">{{ t("settings.strategyGroup") }}</h3>
+              <div class="card">
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.steamModeLabel") }}</div>
+                    <div class="srow-desc">{{ steamModeDesc }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <div class="segs">
+                      <button type="button" :class="{ on: config?.steam_mode === 'auto' }" @click="emit('save-patch', { steam_mode: 'auto' })">
+                        {{ t("settings.steamModeAutoShort") }}
+                      </button>
+                      <button type="button" :class="{ on: config?.steam_mode === 'native' }" @click="emit('save-patch', { steam_mode: 'native' })">
+                        {{ t("settings.steamModeNativeShort") }}
+                      </button>
+                      <button type="button" :class="{ on: config?.steam_mode === 'stub' }" @click="emit('save-patch', { steam_mode: 'stub' })">
+                        {{ t("settings.steamModeStubShort") }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.pinPCores") }}</div>
+                    <div class="srow-desc">{{ t("settings.pinPCoresDesc") }}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    class="switch"
+                    :checked="Boolean(config?.pin_pcores)"
+                    @change="(e) => emit('save-patch', { pin_pcores: (e.target as HTMLInputElement).checked })"
+                  />
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("prefs.autoEnter") }}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    class="switch"
+                    :checked="Boolean(config?.auto_enter)"
+                    @change="(e) => emit('save-patch', { auto_enter: (e.target as HTMLInputElement).checked })"
+                  />
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.autoFailover") }}</div>
+                    <div class="srow-desc">{{ t("settings.autoFailoverDesc") }}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    class="switch"
+                    :checked="Boolean(config?.auto_failover)"
+                    @change="(e) => emit('save-patch', { auto_failover: (e.target as HTMLInputElement).checked })"
+                  />
+                </div>
+
+                <div class="srow" style="flex-direction: column; align-items: stretch; gap: 10px">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.oauthProxy") }}</div>
+                    <div class="srow-desc">{{ t("settings.oauthProxyDesc") }}</div>
+                  </div>
+                  <div class="srow-ctrl" style="width: 100%">
+                    <input
+                      v-model="proxyDraft"
+                      class="ctrl-inp"
+                      :placeholder="t('settings.oauthProxyPlaceholder')"
+                      @keyup.enter="emit('save-patch', { oauth_proxy: proxyDraft.trim() })"
+                    />
+                    <button
+                      type="button"
+                      class="ctrl-btn"
+                      :disabled="busy"
+                      @click="emit('save-patch', { oauth_proxy: proxyDraft.trim() })"
+                    >
+                      {{ t("actions.save") }}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("accounts.prefsSummary") }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <select
+                      class="ctrl-sel"
+                      :value="config?.default_display_mode || ''"
+                      @change="(e) => emit('save-patch', { default_display_mode: (e.target as HTMLSelectElement).value })"
+                    >
+                      <option value="">{{ t("prefs.displayFollow") }}</option>
+                      <option value="window">{{ t("prefs.displayWindow") }}</option>
+                      <option value="fullscreen">{{ t("prefs.displayFullscreen") }}</option>
+                    </select>
+                    <select
+                      class="ctrl-sel"
+                      :value="config?.default_quality_mode || ''"
+                      @change="(e) => emit('save-patch', { default_quality_mode: (e.target as HTMLSelectElement).value })"
+                    >
+                      <option value="">{{ t("prefs.qualityFollow") }}</option>
+                      <option value="LowPower">{{ t("prefs.qualityLowPower") }}</option>
+                      <option value="Default">{{ t("prefs.qualityDefault") }}</option>
+                      <option value="High">{{ t("prefs.qualityHigh") }}</option>
+                      <option value="Presentation">{{ t("prefs.qualityPresentation") }}</option>
+                    </select>
+                    <select
+                      class="ctrl-sel"
+                      :value="config?.default_quality_fps || 0"
+                      @change="(e) => emit('save-patch', { default_quality_fps: Number((e.target as HTMLSelectElement).value) })"
+                    >
+                      <option :value="0">{{ t("prefs.qualityFollow") }}</option>
+                      <option :value="30">30 FPS</option>
+                      <option :value="60">60 FPS</option>
+                      <option :value="120">120 FPS</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.defaultLayoutMode") }}</div>
+                    <div class="srow-desc">{{ t("settings.defaultLayoutModeDesc") }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <select
+                      class="ctrl-sel"
+                      :value="normalizeDefaultLayoutMode(config?.default_layout_mode)"
+                      @change="(e) => emit('save-patch', { default_layout_mode: (e.target as HTMLSelectElement).value })"
+                    >
+                      <option value="tile">{{ t("layoutModes.tile") }}</option>
+                      <option value="focus">{{ t("layoutModes.focus") }}</option>
+                      <option value="cascade">{{ t("layoutModes.cascade") }}</option>
+                      <option value="fullscreen">{{ t("layoutModes.fullscreen") }}</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.smallWindow") }}</div>
+                    <div class="srow-desc">{{ t("settings.smallWindowDesc") }}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    class="switch"
+                    :checked="Boolean(config?.small_window)"
+                    @change="(e) => emit('save-patch', { small_window: (e.target as HTMLInputElement).checked })"
+                  />
+                </div>
+
+                <div v-if="config?.small_window" class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.smallWindowMinW") }} × {{ t("settings.smallWindowMinH") }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <label class="dim-field">
+                      <span>{{ t("settings.smallWindowMinW") }}</span>
+                      <input
+                        v-model.number="minWDraft"
+                        type="number"
+                        class="ctrl-inp dim-inp"
+                        min="120"
+                        max="1024"
+                        placeholder="320"
+                        @change="commitMinSize"
+                        @keyup.enter="commitMinSize"
+                      />
+                    </label>
+                    <span class="dim-sep">×</span>
+                    <label class="dim-field">
+                      <span>{{ t("settings.smallWindowMinH") }}</span>
+                      <input
+                        v-model.number="minHDraft"
+                        type="number"
+                        class="ctrl-inp dim-inp"
+                        min="68"
+                        max="720"
+                        placeholder="180"
+                        @change="commitMinSize"
+                        @keyup.enter="commitMinSize"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.mouseArbiter") }}</div>
+                    <div class="srow-desc">{{ t("settings.mouseArbiterDesc") }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <label v-if="config?.mouse_arbiter" class="dim-field">
+                      <span>{{ t("settings.mouseArbiterMin") }}</span>
+                      <input
+                        v-model.number="mouseMinDraft"
+                        type="number"
+                        class="ctrl-inp dim-inp"
+                        min="1"
+                        max="60"
+                        @change="commitMouseArbiterMin"
+                        @keyup.enter="commitMouseArbiterMin"
+                      />
+                      <span>{{ t("settings.mouseArbiterMinUnit") }}</span>
+                    </label>
+                    <input
+                      type="checkbox"
+                      class="switch"
+                      :checked="Boolean(config?.mouse_arbiter)"
+                      @change="(e) => emit('save-patch', { mouse_arbiter: (e.target as HTMLInputElement).checked })"
+                    />
+                  </div>
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.idlePowerSave") }}</div>
+                    <div class="srow-desc">{{ t("settings.idlePowerSaveDesc") }}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    class="switch"
+                    :checked="Boolean(config?.idle_power_save)"
+                    @change="(e) => emit('save-patch', { idle_power_save: (e.target as HTMLInputElement).checked })"
+                  />
+                </div>
+
+                <div v-if="config?.idle_power_save" class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.idleCpuCap") }} · {{ t("settings.idleTrimSec") }}</div>
+                    <div class="srow-desc">{{ t("settings.idleCpuCapHint") }} · {{ t("settings.idleTrimSecHint") }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <label class="dim-field">
+                      <span>{{ t("settings.idleCpuCap") }}</span>
+                      <input
+                        v-model.number="idleCpuDraft"
+                        type="number"
+                        class="ctrl-inp dim-inp"
+                        min="0"
+                        max="100"
+                        placeholder="0"
+                        @change="commitIdlePowerParams"
+                        @keyup.enter="commitIdlePowerParams"
+                      />
+                      <span>%</span>
+                    </label>
+                    <label class="dim-field">
+                      <span>{{ t("settings.idleTrimSec") }}</span>
+                      <input
+                        v-model.number="idleTrimDraft"
+                        type="number"
+                        class="ctrl-inp dim-inp"
+                        min="0"
+                        max="600"
+                        step="30"
+                        placeholder="0"
+                        @change="commitIdlePowerParams"
+                        @keyup.enter="commitIdlePowerParams"
+                      />
+                      <span>s</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta"><div class="srow-title">{{ t("app.language") }}</div></div>
+                  <div class="segs">
+                    <button type="button" :class="{ on: locale === 'zh-CN' }" @click="emit('change-locale', 'zh-CN')">简体中文</button>
+                    <button type="button" :class="{ on: locale === 'en-US' }" @click="emit('change-locale', 'en-US')">English</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </template>
+
+          <template v-else-if="activeTab === 'data'">
+            <section class="card-group">
+              <div class="card-head-row">
+                <h3 class="card-title">{{ t("storage.sectionTitle") }}</h3>
+                <button type="button" class="ctrl-btn sm-btn" :disabled="storageLoading" @click="loadStorageStats">
+                  <RefreshCw :size="12" :class="{ spin: storageLoading }" /><span>{{ t("storage.refreshBtn") }}</span>
+                </button>
+              </div>
+              <div class="card">
+                <div v-if="storageLoading && !storageStats" class="srow">
+                  <div class="srow-desc">{{ t("storage.loading") }}</div>
+                </div>
+                <template v-else-if="storageStats">
+                  <div class="srow">
+                    <div class="srow-meta">
+                      <div class="srow-title">{{ t("storage.mirrorLabel") }}</div>
+                      <div class="srow-desc">{{ t("storage.mirrorCount", { count: storageStats.mirror_count, n: storageStats.mirror_count }) }}</div>
+                    </div>
+                    <span class="mono-pill">{{ formatBytes(storageStats.mirror_bytes) }}</span>
+                  </div>
+                  <div class="srow">
+                    <div class="srow-meta"><div class="srow-title">{{ t("storage.profilesLabel") }}</div></div>
+                    <span class="mono-pill">{{ formatBytes(storageStats.profiles_bytes) }}</span>
+                  </div>
+                  <div class="srow">
+                    <div class="srow-meta"><div class="srow-title">{{ t("storage.cacheLabel") }}</div></div>
+                    <span class="mono-pill">{{ formatBytes(storageStats.cache_bytes) }}</span>
+                  </div>
+                  <div class="srow">
+                    <div class="srow-meta"><div class="srow-title">{{ t("storage.totalLabel") }}</div></div>
+                    <span class="mono-pill total-pill">{{ formatBytes(storageStats.total_bytes) }}</span>
+                  </div>
+                </template>
+              </div>
+            </section>
+
+            <section class="card-group">
+              <h3 class="card-title">{{ t("backup.sectionTitle") }}</h3>
+              <div class="card">
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("backup.sectionTitle") }}</div>
+                    <div class="srow-desc">{{ t("backup.desc") }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button type="button" class="ctrl-btn" :disabled="busy || exporting || importing" @click="onExportBackup">
+                      <Download :size="13" /><span>{{ exporting ? t("backup.exporting") : t("backup.exportBtn") }}</span>
+                    </button>
+                    <button type="button" class="ctrl-btn" :disabled="busy || exporting || importing" @click="onImportBackup">
+                      <Upload :size="13" /><span>{{ importing ? t("backup.importing") : t("backup.importBtn") }}</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="warn-banner">
+                  <AlertTriangle :size="14" /><span>{{ t("backup.warning") }}</span>
+                </div>
+              </div>
+            </section>
+
+            <section class="card-group">
+              <h3 class="card-title">{{ t("settings.dataGroup") }}</h3>
+              <div class="card">
+                <div class="srow">
+                  <div class="srow-meta"><div class="srow-title">{{ t("steam.localStatus") }}</div></div>
+                  <span class="pill" :class="config?.steam_logged_in ? 'ok' : ''">{{ steamStateText }}</span>
+                </div>
+                <div class="srow">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.dataDir") }}</div>
+                    <div class="srow-desc"><span class="mono-pill ellipsis">{{ config?.data_dir || "%APPDATA%\\SkyLauncher" }}</span></div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button type="button" class="ctrl-btn" :disabled="busy" @click="emit('open-logs')">
+                      <FolderOpen :size="13" /><span>{{ t("settings.openLogs") }}</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("shortcut.launcherBtn") }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button type="button" class="ctrl-btn" :disabled="busy || creatingShortcut" @click="onCreateLauncherShortcut">
+                      <ExternalLink :size="13" /><span>{{ t("shortcut.launcherBtn") }}</span>
+                    </button>
+                    <button type="button" class="ctrl-btn" :disabled="busy" @click="emit('open-agreement')">
+                      <FileText :size="13" /><span>{{ t("settings.viewAgreement") }}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="card-group">
+              <h3 class="card-title">{{ t("settings.dangerGroup") }}</h3>
+              <div class="card card-danger">
+                <div class="srow">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.clearCache") }}</div>
+                    <div class="srow-desc">{{ confirmClear ? t("settings.clearCacheConfirm") : t("settings.clearCacheDesc") }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <template v-if="confirmClear">
+                      <button type="button" class="ctrl-btn" @click="confirmClear = false">{{ t("actions.cancel") }}</button>
+                      <button type="button" class="ctrl-btn danger" :disabled="busy" @click="onConfirmClearCache">
+                        {{ t("actions.confirm") }}
+                      </button>
+                    </template>
+                    <button v-else type="button" class="ctrl-btn danger" :disabled="busy" @click="confirmClear = true">
+                      <Trash2 :size="13" /><span>{{ t("settings.clearCache") }}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("reset.sectionTitle") }}</div>
+                    <div class="srow-desc">{{ confirmReset ? t("reset.confirmText") : t("reset.desc") }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <template v-if="confirmReset">
+                      <button type="button" class="ctrl-btn" :disabled="resetting" @click="confirmReset = false">
+                        {{ t("reset.cancelBtn") }}
+                      </button>
+                      <button type="button" class="ctrl-btn danger" :disabled="busy || resetting" @click="onFactoryReset">
+                        {{ t("reset.confirmBtn") }}
+                      </button>
+                    </template>
+                    <button v-else type="button" class="ctrl-btn danger" :disabled="busy || resetting" @click="confirmReset = true">
+                      <RotateCcw :size="13" /><span>{{ t("reset.btn") }}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </template>
+
+          <template v-else>
+            <section class="card-group">
+              <h3 class="card-title">{{ t("about.versionTitle") }}</h3>
+              <div class="card">
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">
+                      <span>Sky Launcher v{{ displayVersion }}</span>
+                      <span v-if="isDevBuild" class="pill prov-dev">{{ t("about.devBadge") }}</span>
+                    </div>
+                    <div class="srow-desc">{{ t("about.versionLabel") }}: v{{ displayVersion }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button
+                      type="button"
+                      class="primary-btn"
+                      :disabled="busy || checkingUpdate"
+                      @click="onCheckUpdate"
+                    >
+                      <RefreshCw :size="13" :class="{ spin: checkingUpdate }" />
+                      <span>{{ checkingUpdate ? t("about.checking") : t("about.checkBtn") }}</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="srow">
+                  <div class="srow-meta"><div class="srow-title">{{ t("about.buildLabel") }}</div></div>
+                  <span class="mono-pill">{{ displayBuild }}</span>
+                </div>
+                <div class="srow">
+                  <div class="srow-meta"><div class="srow-title">{{ t("about.buildTimeLabel") }}</div></div>
+                  <span class="mono-pill">{{ displayBuildTime }}</span>
+                </div>
+                <div class="srow">
+                  <div class="srow-meta"><div class="srow-title">{{ t("about.goVersionLabel") }}</div></div>
+                  <span class="mono-pill">{{ displayGoVersion }}</span>
+                </div>
+              </div>
+            </section>
+
+            <section class="card-group">
+              <div class="card-head-row">
+                <h3 class="card-title">{{ t("about.provenanceTitle") }}</h3>
+              </div>
+              <div class="card">
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">
+                      <span class="pill" :class="provenanceBadgeClass">{{ provenanceStatusLabel }}</span>
+                      <span v-if="provenanceView?.provenance?.summary" class="prov-summary">
+                        {{ provenanceView.provenance.summary }}
+                      </span>
+                    </div>
+                    <div v-if="provenanceView?.provenance?.detail" class="srow-desc">
+                      {{ provenanceView.provenance.detail }}
+                    </div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button
+                      type="button"
+                      class="ctrl-btn"
+                      :disabled="provenanceLoading"
+                      @click="loadProvenance(true)"
+                    >
+                      <RefreshCw :size="13" :class="{ spin: provenanceLoading }" />
+                      <span>{{ provenanceLoading ? t("about.verifying") : t("about.reverifyBtn") }}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta"><div class="srow-title">{{ t("about.sha256Label") }}</div></div>
+                  <button
+                    v-if="provSha256"
+                    type="button"
+                    class="mono-pill copy-pill"
+                    :title="provSha256"
+                    @click="copySha256(provSha256)"
+                  >
+                    <span>{{ shortSha256 }}</span>
+                    <Check v-if="copiedSha" :size="12" class="copy-ok" />
+                    <Copy v-else :size="12" />
+                  </button>
+                  <span v-else class="mono-pill">—</span>
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta"><div class="srow-title">{{ t("about.commitLabel") }}</div></div>
+                  <span class="mono-pill" :title="provCommitSha || undefined">{{ shortCommitSha }}</span>
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta"><div class="srow-title">{{ t("about.repoLabel") }}</div></div>
+                  <span class="mono-pill ellipsis">{{ trustedRepo || "—" }}</span>
+                </div>
+
+                <div v-if="provenanceView?.provenance?.run_url" class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("about.runLink") }}</div>
+                    <div class="srow-desc">
+                      <span class="mono-pill ellipsis" :title="provenanceView.provenance.run_url">
+                        {{ provenanceView.provenance.run_url }}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button
+                      type="button"
+                      class="ctrl-btn"
+                      @click="onOpenExternal(provenanceView.provenance.run_url!)"
+                    >
+                      <ExternalLink :size="13" /><span>{{ t("about.runLink") }}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="card-group">
+              <h3 class="card-title">{{ t("about.linksTitle") }}</h3>
+              <div class="card">
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ trustedRepo || "GitHub" }}</div>
+                    <div class="srow-desc">
+                      <span class="mono-pill ellipsis">{{ githubRepoUrl || githubReleasesUrl || "—" }}</span>
+                    </div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button
+                      type="button"
+                      class="ctrl-btn"
+                      :disabled="!githubRepoUrl"
+                      @click="onOpenExternal(githubRepoUrl)"
+                    >
+                      <ExternalLink :size="13" /><span>{{ t("about.githubRepo") }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="ctrl-btn"
+                      :disabled="!githubReleasesUrl"
+                      @click="onOpenExternal(githubReleasesUrl)"
+                    >
+                      <ExternalLink :size="13" /><span>{{ t("about.githubReleases") }}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </template>
+        </main>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.dim-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.dim-inp {
+  width: 82px;
+  text-align: center;
+}
+
+.dim-sep {
+  color: var(--faint);
+  font-size: 12px;
+}
+
+.card-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ctrl-btn.sm-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.total-pill {
+  color: var(--acc-text);
+  border-color: rgba(216, 180, 124, 0.3);
+}
+
+.spin {
+  animation: settings-spin 0.9s linear infinite;
+}
+
+.prov-summary {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--tx);
+}
+
+.pill.prov-verified {
+  color: #7fc9a0;
+  border-color: rgba(127, 201, 160, 0.34);
+  background: rgba(127, 201, 160, 0.12);
+}
+
+.pill.prov-dev {
+  color: #7db4f5;
+  border-color: rgba(125, 180, 245, 0.34);
+  background: rgba(125, 180, 245, 0.12);
+}
+
+.pill.prov-disabled {
+  color: #9aa0ac;
+  border-color: rgba(154, 160, 172, 0.28);
+  background: rgba(154, 160, 172, 0.1);
+}
+
+.pill.prov-unverified {
+  color: #f0c272;
+  border-color: rgba(240, 194, 114, 0.34);
+  background: rgba(240, 194, 114, 0.12);
+}
+
+.pill.prov-mismatch {
+  color: #e08d7c;
+  border-color: rgba(224, 141, 124, 0.36);
+  background: rgba(224, 141, 124, 0.12);
+}
+
+.copy-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color 0.15s ease-out, border-color 0.15s ease-out, color 0.15s ease-out;
+}
+
+.copy-pill:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.2);
+  color: var(--tx);
+}
+
+.copy-ok {
+  color: #7fc9a0;
+}
+
+@keyframes settings-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+</style>

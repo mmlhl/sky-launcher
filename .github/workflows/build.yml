@@ -1,0 +1,282 @@
+name: 构建与发布
+
+# 触发条件：
+#   1. 手动触发（Actions 页面点「Run workflow」或 gh workflow run）
+#   2. 推送版本标签（如 v1.0.0）
+# 普通 push 不触发，节省 Actions 额度。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（例如 1.0.0）。留空则自动生成 build-<构建序号>'
+        required: false
+        type: string
+      release:
+        description: '构建完成后创建 GitHub Release 并同步更新服务'
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  UPDATE_API: ${{ vars.UPDATE_API || 'https://api-skylauncher.mmlhl.party' }}
+  APP_KEY: ${{ secrets.APP_KEY }}
+  R2_BUCKET: ${{ vars.R2_BUCKET || 'skylauncher-releases' }}
+  R2_PUBLIC_BASE: ${{ vars.R2_PUBLIC_BASE || 'https://dl-skylauncher.mmlhl.party' }}
+
+jobs:
+  build:
+    name: 构建 Windows 版
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码（含完整历史与标签）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: 计算版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $manual = "${{ inputs.version }}"
+          $tag = "${{ github.ref_name }}"
+
+          if ($manual -ne "") {
+            $v = $manual.TrimStart('v')
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            $v = $tag.TrimStart('v')
+          } else {
+            $v = "build-${{ github.run_number }}"
+          }
+
+          $isRelease = "${{ inputs.release }}" -eq "true" -or "${{ github.ref_type }}" -eq "tag"
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "release=$($isRelease.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "版本号: $v / 创建 Release: $isRelease"
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 构建前端
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: 运行仓库治理门禁与测试
+        env:
+          CGO_ENABLED: '0'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/check-repo.ps1 -Mode full
+
+      - name: 计算更新说明
+        id: notes
+        shell: pwsh
+        run: |
+          if (Test-Path RELEASE_NOTES.md) {
+            $notes = ((Get-Content RELEASE_NOTES.md -Encoding utf8) | Where-Object { $_.Trim() }) -join "`n"
+          } else {
+            $prev = (git tag --sort=-creatordate)[1]
+            $lines = if ($prev) { git log --oneline "$prev..HEAD" | Where-Object { $_ -notmatch '^[0-9a-f]{7} (ci|docs)[:(（]' } } else { @() }
+            $notes = ($lines | ForEach-Object { $_ -replace '^[0-9a-f]{7} ', '- ' }) -join "`n"
+          }
+          if (Test-Path RELEASE_FULL.md) {
+            $full = ((Get-Content RELEASE_FULL.md -Encoding utf8) | Where-Object { $_.Trim() }) -join "`n"
+          } else {
+            $full = $notes
+          }
+          "notes<<NOTE" >> $env:GITHUB_OUTPUT
+          $notes >> $env:GITHUB_OUTPUT
+          "NOTE" >> $env:GITHUB_OUTPUT
+          "full<<FULL" >> $env:GITHUB_OUTPUT
+          $full >> $env:GITHUB_OUTPUT
+          "FULL" >> $env:GITHUB_OUTPUT
+          Write-Host "公告（弹窗 / changelog）:"; Write-Host $notes
+
+      - name: 编译 exe（注入版本、构建号与构建时间）
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          $bt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mmZ")
+          $ldflags = "-s -w -H=windowsgui -X sky-launcher/internal/core.Version=${{ steps.ver.outputs.version }} -X sky-launcher/internal/core.Build=${{ github.run_number }} -X sky-launcher/internal/core.BuildTime=$bt"
+          $out = "sky-launcher-v${{ steps.ver.outputs.version }}.exe"
+          go build -trimpath -ldflags $ldflags -o $out ./cmd/sky-launcher
+          $size = [math]::Round((Get-Item $out).Length / 1MB, 1)
+          Write-Host "构建完成: $out ($size MB)"
+
+      - name: 计算产物元信息与 SHA-256
+        id: meta
+        shell: pwsh
+        run: |
+          $exe = "sky-launcher-v${{ steps.ver.outputs.version }}.exe"
+          $sha256 = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          $size = (Get-Item $exe).Length
+          $bundle = "$exe.sigstore.json"
+          "$sha256  $exe" | Set-Content -Path "SHA256SUMS.txt" -Encoding utf8NoBOM
+          "sha256=$sha256" >> $env:GITHUB_OUTPUT
+          "size=$size" >> $env:GITHUB_OUTPUT
+          "exe_name=$exe" >> $env:GITHUB_OUTPUT
+          "bundle_name=$bundle" >> $env:GITHUB_OUTPUT
+          Write-Host "产物元信息: $exe / SHA-256=$sha256 / Size=$size"
+
+      - name: 生成 GitHub 官方构建溯源证明 (Sigstore Attestation)
+        if: steps.ver.outputs.release == 'true'
+        id: attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: 'sky-launcher-v${{ steps.ver.outputs.version }}.exe'
+
+      - name: 整理 Sigstore 溯源证明文件
+        if: steps.ver.outputs.release == 'true'
+        id: bundle
+        shell: pwsh
+        run: |
+          $bundlePath = "${{ steps.attest.outputs.bundle-path }}"
+          $target = "${{ steps.meta.outputs.bundle_name }}"
+          if ($bundlePath -and (Test-Path $bundlePath)) {
+            Copy-Item -Path $bundlePath -Destination $target -Force
+            "has_bundle=true" >> $env:GITHUB_OUTPUT
+            Write-Host "已生成溯源证明文件: $target"
+          } else {
+            Write-Host "::warning::未找到 Sigstore 溯源证明文件 (bundle-path='$bundlePath')，将跳过证明文件分发。"
+            "has_bundle=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: 上传产物到 Cloudflare R2
+        if: steps.ver.outputs.release == 'true'
+        id: r2
+        shell: pwsh
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          $endpoint = if ($env:R2_ENDPOINT) { $env:R2_ENDPOINT.Trim() } else { "" }
+          if ([string]::IsNullOrWhiteSpace($endpoint) -and -not [string]::IsNullOrWhiteSpace($env:R2_ACCOUNT_ID)) {
+            $endpoint = "https://$($env:R2_ACCOUNT_ID.Trim()).r2.cloudflarestorage.com"
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:R2_ACCESS_KEY_ID) -or
+              [string]::IsNullOrWhiteSpace($env:R2_SECRET_ACCESS_KEY) -or
+              [string]::IsNullOrWhiteSpace($endpoint)) {
+            Write-Host "::warning::未配置 R2 凭证或 Endpoint，已跳过 Cloudflare R2 上传。"
+            "direct_url=" >> $env:GITHUB_OUTPUT
+            "attestation_url=" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          $env:AWS_ACCESS_KEY_ID = $env:R2_ACCESS_KEY_ID
+          $env:AWS_SECRET_ACCESS_KEY = $env:R2_SECRET_ACCESS_KEY
+          $env:AWS_DEFAULT_REGION = "auto"
+          $env:AWS_EC2_METADATA_DISABLED = "true"
+
+          $bucket = $env:R2_BUCKET
+          $publicBase = $env:R2_PUBLIC_BASE.TrimEnd('/')
+          $exe = "${{ steps.meta.outputs.exe_name }}"
+          $bundle = "${{ steps.meta.outputs.bundle_name }}"
+
+          aws s3 cp $exe "s3://$bucket/$exe" `
+            --endpoint-url $endpoint `
+            --content-type "application/vnd.microsoft.portable-executable" `
+            --cache-control "public, max-age=31536000, immutable" `
+            --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "上传 $exe 到 R2 失败 (exit code: $LASTEXITCODE)"
+          }
+          $directUrl = "$publicBase/$exe"
+
+          $attestationUrl = ""
+          if (Test-Path $bundle) {
+            aws s3 cp $bundle "s3://$bucket/$bundle" `
+              --endpoint-url $endpoint `
+              --content-type "application/json" `
+              --cache-control "public, max-age=31536000, immutable" `
+              --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "上传 $bundle 到 R2 失败 (exit code: $LASTEXITCODE)"
+            }
+            $attestationUrl = "$publicBase/$bundle"
+          }
+
+          "direct_url=$directUrl" >> $env:GITHUB_OUTPUT
+          "attestation_url=$attestationUrl" >> $env:GITHUB_OUTPUT
+          Write-Host "R2 上传完成: direct_url=$directUrl / attestation_url=$attestationUrl"
+
+      - name: 登记新版本到更新服务
+        if: steps.ver.outputs.release == 'true' && env.APP_KEY != ''
+        env:
+          APP_KEY: ${{ secrets.APP_KEY }}
+          CHANGELOG_NOTES: ${{ steps.notes.outputs.notes }}
+        shell: pwsh
+        run: |
+          $ver = '${{ steps.ver.outputs.version }}'
+          $notes = $env:CHANGELOG_NOTES
+          $body = @{
+            version         = $ver
+            build           = [int]'${{ github.run_number }}'
+            download_url    = 'https://github.com/${{ github.repository }}/releases/latest'
+            direct_url      = '${{ steps.r2.outputs.direct_url }}'
+            sha256          = '${{ steps.meta.outputs.sha256 }}'
+            size            = [int64]'${{ steps.meta.outputs.size }}'
+            attestation_url = '${{ steps.r2.outputs.attestation_url }}'
+            commit_sha      = '${{ github.sha }}'
+            run_url         = 'https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+            changelog       = $notes
+            force           = $false
+          } | ConvertTo-Json -Compress
+          $apiBase = $env:UPDATE_API.TrimEnd('/')
+          try {
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+            Invoke-RestMethod -Uri "$apiBase/admin/version" -Method Post -ContentType "application/json; charset=utf-8" -Headers @{ "X-App-Key" = $env:APP_KEY } -Body $bytes
+            Write-Host "已登记版本到更新服务"
+          } catch {
+            Write-Warning ("登记版本失败: " + $_.Exception.Message)
+          }
+
+      - name: 创建 GitHub Release
+        if: steps.ver.outputs.release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: v${{ steps.ver.outputs.version }}
+          files: |
+            ${{ steps.meta.outputs.exe_name }}
+            ${{ steps.meta.outputs.bundle_name }}
+            SHA256SUMS.txt
+          fail_on_unmatched_files: false
+          draft: false
+          prerelease: false
+          body: |
+            ## Sky Launcher 国际服 v${{ steps.ver.outputs.version }}
+
+            ### 本次更新
+            ${{ steps.notes.outputs.full }}
+
+            ---
+
+            ### 校验与正版溯源
+            - **SHA-256**：`${{ steps.meta.outputs.sha256 }}`
+            - **Sigstore 官方构建证明**：已随本次 Release 一并发布 `${{ steps.meta.outputs.bundle_name }}`，启动器内「设置 → 更新与关于」可一键离线验真，也可执行：
+              ```bash
+              gh attestation verify ${{ steps.meta.outputs.exe_name }} -R ${{ github.repository }}
+              ```

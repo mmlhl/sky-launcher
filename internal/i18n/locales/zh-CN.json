@@ -1,0 +1,9 @@
+{
+  "app.name": "Sky Launcher",
+  "app.ready": "服务已就绪",
+  "tunnel.noop.detail": "直连模式",
+  "err.internal": "内部错误",
+  "err.game_dir_invalid": "游戏目录无效，请先设置或自动探测 Sky.exe 路径",
+  "err.steam_not_running": "Steam 客户端未运行",
+  "err.instance_running": "仍有运行中的游戏实例"
+}

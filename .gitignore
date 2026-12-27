@@ -1,0 +1,53 @@
+# 本地 AI 文档与沙盒（绝不上传远程）
+/AGENTS.md
+/CLAUDE.md
+/.ai/
+/.local/
+
+# 构建产物与二进制
+/build/
+*.exe
+*.exe~
+*.dll
+
+# 前端依赖与产物（由 scripts/build.ps1 统一生成，不提交编译产物）
+/web/node_modules/
+/web/.vite/
+/web/node_modules/.vite/
+/web/dist/
+*.tsbuildinfo
+/web/.env.local
+/web/.env.*.local
+/web/npm-debug.log*
+/internal/ui/dist/*
+!/internal/ui/dist/.gitkeep
+
+# 运行期数据、抓包与隐私凭证
+.env
+.env.*
+*.log
+*.out
+*.err
+*.jsonl
+*.har
+*.pcap
+*.pcapng
+*.key
+*.pem
+*.p12
+*.pfx
+*.zip
+*.7z
+*.rar
+/data/
+/logs/
+/profiles/
+
+# Python / 编辑器
+.venv*/
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+*.swp
+.DS_Store

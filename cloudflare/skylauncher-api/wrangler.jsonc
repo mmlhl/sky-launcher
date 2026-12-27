@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "skylauncher-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-27",
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+      "persist": true
+    },
+    "traces": {
+      "enabled": true,
+      "persist": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "skylauncher-db",
+      // 部署到自己的 Cloudflare 账号时，替换为 `wrangler d1 create skylauncher-db` 返回的 database_id
+      "database_id": "<YOUR_D1_DATABASE_ID>"
+    }
+  ]
+}

@@ -1,0 +1,205 @@
+<!-- @summary 停靠容器单游戏槽位卡片（24px 独立标题栏：聚焦、设主位、拆出分窗、关闭单游戏与拖拽快照） -->
+<script setup lang="ts">
+import { ArrowUpRight, Star, X } from "lucide-vue-next";
+import type { DockSlotInfo } from "../api/client";
+import { useI18n } from "../i18n";
+
+const props = defineProps<{
+  slot: DockSlotInfo;
+  index: number;
+  zone: "top" | "center" | "right";
+  editMode: boolean;
+  primary: boolean;
+  canPromote: boolean;
+  canDetach: boolean;
+  busy: boolean;
+  showSnapshot: boolean;
+  snapshotSrc: string;
+}>();
+
+const emit = defineEmits<{
+  focus: [slot: DockSlotInfo];
+  promote: [accountId: string];
+  detach: [slot: DockSlotInfo];
+  closeGame: [slot: DockSlotInfo];
+}>();
+
+const { t } = useI18n();
+</script>
+
+<template>
+  <div class="slot-card" :class="{ editing: editMode, primary }">
+    <div class="slot-head" @mousedown.prevent @click="emit('focus', slot)">
+      <span class="slot-name ellipsis">
+        <template v-if="editMode">#{{ index + 1 }} · </template>{{ slot.label }}
+      </span>
+      <div class="slot-actions" @mousedown.stop.prevent @click.stop>
+        <button
+          v-if="editMode || primary"
+          type="button"
+          class="slot-ico slot-star"
+          :class="{ on: primary, clickable: canPromote && !primary }"
+          :title="t('dock.makePrimary')"
+          @click="canPromote && emit('promote', slot.account_id)"
+        >
+          <Star :size="11" :fill="primary ? 'currentColor' : 'none'" />
+        </button>
+        <button
+          v-if="canDetach"
+          type="button"
+          class="slot-ico slot-detach"
+          :class="{ 'always-bright': editMode }"
+          :disabled="busy"
+          :title="t('dock.detachSlot')"
+          @click="emit('detach', slot)"
+        >
+          <ArrowUpRight :size="12" />
+        </button>
+        <button
+          type="button"
+          class="slot-ico slot-close"
+          :disabled="busy"
+          :title="t('dock.closeGame')"
+          @click="emit('closeGame', slot)"
+        >
+          <X :size="12" />
+        </button>
+      </div>
+    </div>
+
+    <div
+      class="slot-viewport"
+      :data-slot-pid="slot.pid"
+      :data-slot-key="slot.account_id"
+      :data-slot-zone="zone"
+    >
+      <img v-if="showSnapshot" class="slot-snapshot" :src="snapshotSrc" alt="" />
+      <span v-else class="slot-hole-hint">{{ t("dock.mockSlotHint") }}</span>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.slot-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #101012;
+  overflow: hidden;
+  transition: border-color 0.14s ease;
+}
+.slot-card.primary {
+  border-color: rgba(216, 180, 124, 0.24);
+}
+.slot-card.editing {
+  border-style: dashed;
+  border-color: rgba(216, 180, 124, 0.36);
+}
+
+.slot-head {
+  flex: none;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 5px 0 8px;
+  background: #141418;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+}
+.slot-head:hover {
+  background: #19191f;
+}
+
+.slot-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--tx);
+  line-height: 1;
+}
+
+.slot-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.slot-ico {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.slot-ico:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.slot-star.on {
+  color: var(--acc);
+}
+.slot-star:not(.on):hover {
+  color: var(--acc);
+  background: rgba(216, 180, 124, 0.12);
+}
+
+.slot-detach {
+  opacity: 0.52;
+}
+.slot-head:hover .slot-detach,
+.slot-detach.always-bright {
+  opacity: 0.92;
+}
+.slot-detach:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--acc-text);
+  background: rgba(216, 180, 124, 0.14);
+}
+
+.slot-close {
+  opacity: 0.65;
+}
+.slot-head:hover .slot-close {
+  opacity: 0.95;
+}
+.slot-close:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--bad);
+  background: var(--badbg);
+}
+
+.slot-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  background: #08080a;
+  overflow: hidden;
+}
+.slot-snapshot {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.slot-hole-hint {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.14);
+  pointer-events: none;
+}
+</style>

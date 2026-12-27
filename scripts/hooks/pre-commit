@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+SHELL_EXE="powershell.exe"
+if command -v pwsh.exe >/dev/null 2>&1; then
+  SHELL_EXE="pwsh.exe"
+elif command -v pwsh >/dev/null 2>&1; then
+  SHELL_EXE="pwsh"
+fi
+exec "$SHELL_EXE" -NoProfile -ExecutionPolicy Bypass -File "scripts/check-repo.ps1" -Mode pre-commit
