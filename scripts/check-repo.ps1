@@ -87,11 +87,13 @@ try {
     $prevCgo = $env:CGO_ENABLED
     $env:CGO_ENABLED = "0"
     try {
-        $goJson = go list -json ./internal/... 2>&1
+        $goJson = go list -json ./internal/...
         if ($LASTEXITCODE -ne 0) {
-            Add-Failure "[架构检查] go list 执行失败: $($goJson -join "`n")"
+            Add-Failure "[架构检查] go list 执行失败 (exit code: $LASTEXITCODE)"
         } else {
-            $rawText = ($goJson -join "`n")
+            $rawText = ($goJson -join "`n").Trim()
+            $firstBrace = $rawText.IndexOf('{')
+            if ($firstBrace -gt 0) { $rawText = $rawText.Substring($firstBrace) }
             $pkgBlocks = $rawText -split '(?m)^\}\s*\{'
             $pkgs = @()
             for ($i = 0; $i -lt $pkgBlocks.Count; $i++) {
