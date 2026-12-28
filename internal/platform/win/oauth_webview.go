@@ -196,7 +196,7 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 	}
 	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", strings.Join(args, " "))
 
-	const winW, winH = 430, 760
+	winW, winH := oauthWindowSize(cfg.Channel)
 	ox, oy, ow, oh := ScaleWindowToWorkArea(winW, winH)
 	className, hInst := registerOAuthWindowClass()
 	titlePtr, _ := syscall.UTF16PtrFromString("Sky OAuth - " + cfg.Channel)
@@ -397,6 +397,8 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 func oauthInitScript() string {
 	return `
 (function() {
+  // 仅在 TGC 中转与回调域名执行，不在 Facebook/Google 等第三方登录页触发任何 DOM 或 window.chrome.webview 访问，降低风控特征。
+  if (location.hostname !== "live.radiance.thatgamecompany.com") return;
   function post(obj) {
     try { window.chrome && window.chrome.webview && window.chrome.webview.postMessage(JSON.stringify(obj)); } catch (e) {}
   }
@@ -575,9 +577,18 @@ func useMobileUserAgent(channel string) bool {
 	return strings.EqualFold(strings.TrimSpace(channel), "Huawei")
 }
 
+// oauthWindowSize 按渠道返回初始窗口尺寸：Facebook 桌面登录页校验 wd 视口指纹，需标准桌面宽高比；其余渠道保持紧凑竖窗。
+func oauthWindowSize(channel string) (int, int) {
+	if strings.EqualFold(strings.TrimSpace(channel), "Facebook") {
+		return 960, 720
+	}
+	return 430, 760
+}
+
 func isAntiBotCookie(name string) bool {
 	switch name {
-	case "_abck", "bm_sz", "bm_sv", "bm_mi", "ak_bmsc":
+	case "_abck", "bm_sz", "bm_sv", "bm_mi", "ak_bmsc",
+		"wd", "presence", "dpr", "act", "m_pixel_ratio":
 		return true
 	default:
 		return false
