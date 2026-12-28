@@ -1,5 +1,7 @@
 # Sky Launcher（光遇国际服多渠道启动器）
 
+> **光遇国际服 PC 多开以及登录非 Steam 渠道** · Sky: Children of the Light (Global) PC Multi-Instance & Non-Steam Channel Login Launcher
+
 [English](README.md) | **简体中文**
 
 <!-- 后续新增语言文档时，可按 README.<locale>.md（如 README.ja-JP.md）命名并在此处追加链接 -->
