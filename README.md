@@ -11,26 +11,30 @@ It supports both **native Steam launch** and **direct login across 7 non-Steam m
 ## Key Features
 
 - **Multi-Channel Global Auth**: Sign in via official TGC Web OAuth across Google, Apple, Facebook, Nintendo, PlayStation, Twitch, Huawei, plus native current Steam account. Supports binding multiple channels to the same Sky account with automatic failover.
-- **Multi-Instance & Multi-Container Docking**: Launch groups with free-window rect capture/restore, lightweight WebView2 multi-container docking (split, merge, custom layouts, focus auto-swap), fullscreen mode, and a live DWM monitoring wall.
+- **Multi-Instance & Multi-Container Docking**: Launch groups with free-window rect capture/restore, lightweight WebView2 multi-container docking (split, merge, custom layouts, focus auto-swap, remembered window rect), fullscreen mode, visual Play-button auto-click, and a live DWM monitoring wall.
 - **Zero-Touch Isolation**: Runs each instance from an NTFS hard-link mirror without ever modifying the original Steam game directory.
-- **Portable Backup & Self-Update**: Portable `.zip` export/import (DPAPI re-encryption), desktop `.lnk` shortcuts with single-instance forwarding, offline Sigstore provenance verification, and in-app atomic self-update.
+- **Portable Backup & Shortcuts**: Portable `.zip` export/import with DPAPI credential re-encryption, desktop `.lnk` shortcuts for accounts/groups/launcher with single-instance forwarding, storage inspection, and factory reset.
+- **Provenance Verification & Atomic Self-Update**: Built-in anti-pollution DNS fallback, pure-Go offline Sigstore Bundle cryptographic provenance verification, GitHub Actions CI signing, Cloudflare Worker/D1/R2 release distribution, and in-app atomic self-update.
 - **Extensible Internationalization (i18n)**: Built-in English and Simplified Chinese UI, with a registry-driven locale architecture ready for additional languages.
 
 ## Repository Structure
 
 | Path | Responsibility |
 |---|---|
-| `cmd/sky-launcher/` | Single application entry point and subprocess role routing |
-| `internal/core/` | Application lifecycle and thin business orchestration |
+| `cmd/sky-launcher/` | Single application entry point and subprocess role routing (`--oauth-window`, `--dock-window`, `--version-json`) |
+| `internal/core/` | Application lifecycle, launch groups, backup/shortcuts, update orchestration |
 | `internal/auth/` | Global TGC Web OAuth multi-channel auth contracts |
-| `internal/runtime/` | Hard-link mirror isolation, Steam-free runtime, and instance launch |
+| `internal/runtime/` | Hard-link mirror isolation, Steam-free runtime, instance launch, and visual Play-button auto-click |
 | `internal/tunnel/` | Pluggable acceleration tunnel abstraction (defaults to `Noop`) |
+| `internal/netdns/` | Three-tier anti-pollution DNS fallback (system DNS → public UDP → IP-direct DoH, zero internal deps) |
+| `internal/release/` | Release checks, pure-Go offline Sigstore provenance verification, and atomic self-update |
 | `internal/platform/win/` | Pure Win32 & WebView2 system wrappers (zero internal reverse dependencies) |
-| `internal/i18n/` | Embedded backend locale catalogs and BCP 47 fallback translator |
-| `internal/release/` | Release update checks, Sigstore bundle verification, and self-update |
+| `internal/i18n/` | Embedded backend locale catalogs and BCP 47 fallback translator (zero internal deps) |
 | `internal/ui/` | Local HTTP control-plane API and `go:embed` frontend assets |
 | `web/` | Vue 3 + TypeScript + Naive UI frontend console & dock container UI |
-| `scripts/` | Unified build (`build.ps1`), repo gate (`check-repo.ps1`), and docgen (`gen-docs.ps1`) |
+| `cloudflare/skylauncher-api/` | Cloudflare Worker + D1 schema for release metadata, announcements, and provenance lookup |
+| `.github/workflows/` | Automated CI build, Sigstore attestation, GitHub Release, R2 upload, and D1 registration |
+| `scripts/` | Unified build (`build.ps1`), repo gate (`check-repo.ps1`), docgen (`gen-docs.ps1`), and hooks (`install-hooks.ps1`) |
 | `docs/` | Public developer and module documentation |
 
 ## Build & Verification
@@ -50,6 +54,14 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1
 ```
 
 > Pass `-SkipWeb` when debugging Go backend changes without rebuilding the frontend.
+
+## Release & Provenance Workflow
+
+Pushing a semver tag (`v*.*.*`) triggers `.github/workflows/build.yml`, which:
+
+1. Builds the frontend (`web/`) and single-file Windows executable (`CGO_ENABLED=0`) with injected `Version`, `Build`, and `BuildTime`;
+2. Generates a Sigstore provenance attestation bundle (`.sigstore.json`) via `actions/attest-build-provenance`;
+3. Publishes the executable and `.sigstore.json` to GitHub Releases and Cloudflare R2, and registers the release record in Cloudflare D1.
 
 ## Adding More Languages
 
