@@ -15,27 +15,40 @@ import (
 
 // ProtocolAuthStartRequest 描述前端发起协议登录时的意图参数。
 type ProtocolAuthStartRequest struct {
-	Channel   string `json:"channel"`
-	Intent    string `json:"intent"` // "add" | "bind" | "login"
-	AccountID string `json:"account_id,omitempty"`
+	Channel     string `json:"channel"`
+	Intent      string `json:"intent"` // "add" | "bind" | "login"
+	AccountID   string `json:"account_id,omitempty"`
+	Mode        string `json:"mode,omitempty"` // "" / "qr" | "credentials"
+	AccountName string `json:"account_name,omitempty"`
+	Password    string `json:"password,omitempty"`
+}
+
+// ProtocolGuardCodeSubmitRequest 描述前端提交二次验证码的参数。
+type ProtocolGuardCodeSubmitRequest struct {
+	SessionID string `json:"session_id"`
+	Code      string `json:"code"`
+	CodeType  int    `json:"code_type,omitempty"`
 }
 
 // ProtocolAuthPollResult 描述协议登录会话的轮询视图（确认后附带落盘账号及重复提示）。
 type ProtocolAuthPollResult struct {
-	SessionID   string              `json:"session_id"`
-	Channel     auth.Channel        `json:"channel"`
-	Kind        auth.ProtocolKind   `json:"kind"`
-	Intent      string              `json:"intent"`
-	AccountID   string              `json:"account_id,omitempty"`
-	Status      auth.ProtocolStatus `json:"status"`
-	Step        int                 `json:"step"`
-	QRDataURL   string              `json:"qr_data_url,omitempty"`
-	QRContent   string              `json:"qr_content,omitempty"`
-	ExpiresAt   int64               `json:"expires_at,omitempty"`
-	ErrorCode   string              `json:"error_code,omitempty"`
-	ErrorMsg    string              `json:"error_msg,omitempty"`
-	Account     *Account            `json:"account,omitempty"`
-	DuplicateOf *DuplicateRef       `json:"duplicate_of,omitempty"`
+	SessionID     string              `json:"session_id"`
+	Channel       auth.Channel        `json:"channel"`
+	Kind          auth.ProtocolKind   `json:"kind"`
+	Intent        string              `json:"intent"`
+	AccountID     string              `json:"account_id,omitempty"`
+	Status        auth.ProtocolStatus `json:"status"`
+	Step          int                 `json:"step"`
+	QRDataURL     string              `json:"qr_data_url,omitempty"`
+	QRContent     string              `json:"qr_content,omitempty"`
+	ExpiresAt     int64               `json:"expires_at,omitempty"`
+	NeedGuardCode bool                `json:"need_guard_code,omitempty"`
+	GuardTypes    []int               `json:"guard_types,omitempty"`
+	GuardHint     string              `json:"guard_hint,omitempty"`
+	ErrorCode     string              `json:"error_code,omitempty"`
+	ErrorMsg      string              `json:"error_msg,omitempty"`
+	Account       *Account            `json:"account,omitempty"`
+	DuplicateOf   *DuplicateRef       `json:"duplicate_of,omitempty"`
 }
 
 type managedProtocolSession struct {
@@ -84,7 +97,23 @@ func (s *Service) StartProtocolAuth(ctx context.Context, req ProtocolAuthStartRe
 	s.pruneProtocolSessions()
 	proxyKey := "proto-" + string(ch) + "-" + randomHex4()
 	proxyURL := s.resolveOAuthProxy(ctx, proxyKey)
-	sess, err := prov.Start(ctx, auth.AcquireOptions{ProxyURL: proxyURL})
+
+	var (
+		sess auth.ProtocolSession
+		err  error
+	)
+	if strings.EqualFold(strings.TrimSpace(req.Mode), string(auth.ProtocolCredentials)) {
+		credProv, ok := prov.(auth.CredentialsProtocolProvider)
+		if !ok {
+			return ProtocolAuthPollResult{}, fmt.Errorf("渠道 %s 暂不支持协议账密登录", req.Channel)
+		}
+		sess, err = credProv.StartCredentials(ctx, auth.ProtocolCredentialsRequest{
+			AccountName: req.AccountName,
+			Password:    req.Password,
+		}, auth.AcquireOptions{ProxyURL: proxyURL})
+	} else {
+		sess, err = prov.Start(ctx, auth.AcquireOptions{ProxyURL: proxyURL})
+	}
 	if err != nil {
 		return ProtocolAuthPollResult{}, err
 	}
@@ -143,6 +172,31 @@ func (s *Service) PollProtocolAuth(ctx context.Context, sessionID string) (Proto
 	res.Account = managed.account
 	res.DuplicateOf = managed.duplicateOf
 	return res, nil
+}
+
+// SubmitProtocolGuardCode 向进行中的协议账密会话提交二次验证码（如 Steam 邮箱码 / 手机令牌码）。
+func (s *Service) SubmitProtocolGuardCode(ctx context.Context, req ProtocolGuardCodeSubmitRequest) (ProtocolAuthPollResult, error) {
+	sid := strings.TrimSpace(req.SessionID)
+	if sid == "" {
+		return ProtocolAuthPollResult{}, errors.New("缺少 session_id")
+	}
+	s.protoMu.Lock()
+	managed := s.protoSessions[sid]
+	s.protoMu.Unlock()
+	if managed == nil || managed.session == nil {
+		return ProtocolAuthPollResult{}, errors.New("登录会话不存在或已过期，请重新登录")
+	}
+	sub, ok := managed.session.(auth.GuardCodeSubmitter)
+	if !ok {
+		return ProtocolAuthPollResult{}, errors.New("当前会话不支持提交验证码")
+	}
+	if err := sub.SubmitGuardCode(ctx, auth.ProtocolGuardCodeRequest{
+		Code:     req.Code,
+		CodeType: req.CodeType,
+	}); err != nil {
+		return ProtocolAuthPollResult{}, err
+	}
+	return protocolStateToResult(managed, managed.session.State()), nil
 }
 
 // CancelProtocolAuth 主动取消并清理指定协议登录会话。
@@ -238,17 +292,20 @@ func (s *Service) pruneProtocolSessions() {
 
 func protocolStateToResult(managed *managedProtocolSession, st auth.ProtocolState) ProtocolAuthPollResult {
 	return ProtocolAuthPollResult{
-		SessionID: st.SessionID,
-		Channel:   st.Channel,
-		Kind:      st.Kind,
-		Intent:    managed.intent,
-		AccountID: managed.accountID,
-		Status:    st.Status,
-		Step:      st.Step,
-		QRDataURL: st.QRDataURL,
-		QRContent: st.QRContent,
-		ExpiresAt: st.ExpiresAt,
-		ErrorCode: st.ErrorCode,
-		ErrorMsg:  st.ErrorMsg,
+		SessionID:     st.SessionID,
+		Channel:       st.Channel,
+		Kind:          st.Kind,
+		Intent:        managed.intent,
+		AccountID:     managed.accountID,
+		Status:        st.Status,
+		Step:          st.Step,
+		QRDataURL:     st.QRDataURL,
+		QRContent:     st.QRContent,
+		ExpiresAt:     st.ExpiresAt,
+		NeedGuardCode: st.NeedGuardCode,
+		GuardTypes:    st.GuardTypes,
+		GuardHint:     st.GuardHint,
+		ErrorCode:     st.ErrorCode,
+		ErrorMsg:      st.ErrorMsg,
 	}
 }

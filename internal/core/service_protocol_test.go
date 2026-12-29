@@ -3,8 +3,10 @@ package core
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,7 +27,7 @@ type mockProtocolSession struct {
 	canceled atomic.Bool
 }
 
-func (m *mockProtocolSession) ID() string           { return m.id }
+func (m *mockProtocolSession) ID() string            { return m.id }
 func (m *mockProtocolSession) Channel() auth.Channel { return m.channel }
 func (m *mockProtocolSession) Kind() auth.ProtocolKind {
 	return m.kind
@@ -62,9 +64,10 @@ type mockProtocolProvider struct {
 	channel auth.Channel
 	kind    auth.ProtocolKind
 
-	mu       sync.Mutex
-	seq      int
-	sessions []*mockProtocolSession
+	mu            sync.Mutex
+	seq           int
+	sessions      []*mockProtocolSession
+	silentRefresh func(ctx context.Context, cookies []auth.SavedCookie, opts auth.AcquireOptions) (*auth.Credential, []auth.SavedCookie, error)
 }
 
 func (p *mockProtocolProvider) Channel() auth.Channel   { return p.channel }
@@ -92,7 +95,10 @@ func (p *mockProtocolProvider) Start(_ context.Context, _ auth.AcquireOptions) (
 	p.sessions = append(p.sessions, sess)
 	return sess, nil
 }
-func (p *mockProtocolProvider) SilentRefresh(_ context.Context, _ []auth.SavedCookie, _ auth.AcquireOptions) (*auth.Credential, []auth.SavedCookie, error) {
+func (p *mockProtocolProvider) SilentRefresh(ctx context.Context, cookies []auth.SavedCookie, opts auth.AcquireOptions) (*auth.Credential, []auth.SavedCookie, error) {
+	if p.silentRefresh != nil {
+		return p.silentRefresh(ctx, cookies, opts)
+	}
 	return nil, nil, nil
 }
 
@@ -221,17 +227,22 @@ func TestServiceProtocolAuthLifecycle(t *testing.T) {
 	}
 	svc.protoAuth.Register(mockProv)
 
-	// 1. 验证 AuthCapabilities 声明
+	// 1. 验证 AuthCapabilities 声明（Huawei 双路线，Steam 仅协议路线）
 	caps := svc.AuthCapabilities()
-	var hwCap *auth.ChannelCapability
+	var hwCap, steamCap *auth.ChannelCapability
 	for i := range caps {
-		if caps[i].Channel == auth.ChannelHuawei {
+		switch caps[i].Channel {
+		case auth.ChannelHuawei:
 			hwCap = &caps[i]
-			break
+		case auth.ChannelSteam:
+			steamCap = &caps[i]
 		}
 	}
 	if hwCap == nil || hwCap.DefaultRoute != auth.RouteProtocol || len(hwCap.Routes) != 2 {
 		t.Fatalf("AuthCapabilities 中的 Huawei 能力声明异常: %+v", hwCap)
+	}
+	if steamCap == nil || steamCap.DefaultRoute != auth.RouteProtocol || len(steamCap.Routes) != 1 || steamCap.Routes[0].Route != auth.RouteProtocol {
+		t.Fatalf("AuthCapabilities 中的 Steam 协议独占能力声明异常: %+v", steamCap)
 	}
 
 	// 2. 发起协议登录 (intent="add")
@@ -309,5 +320,311 @@ func TestServiceProtocolAuthLifecycle(t *testing.T) {
 	}
 	if _, err := svc.PollProtocolAuth(ctx, startRes2.SessionID); err == nil {
 		t.Fatal("CancelProtocolAuth 清理后再次 PollProtocolAuth 应返回会话不存在错误")
+	}
+}
+
+func TestAcquireProtocolOnlyChannelSilentRefresh(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore 失败: %v", err)
+	}
+	if _, err := st.SaveConfig(Config{GameDir: t.TempDir()}); err != nil {
+		t.Fatalf("SaveConfig 失败: %v", err)
+	}
+
+	webReg := auth.NewRegistry()
+	auth.RegisterAllWebOAuth(webReg)
+	if _, hasSteamWeb := webReg.Get(auth.ChannelSteam); hasSteamWeb {
+		t.Fatal("测试前提失败: ChannelSteam 不应注册在 Web OAuth 注册表中")
+	}
+
+	svc := NewService(st, webReg, tunnel.NewNoopProvider(), runtime.NewManager(st.StubCacheDir()))
+	defer svc.CloseRuntimeTools()
+
+	var refreshCalls atomic.Int32
+	var rejectNext atomic.Bool
+	mockSteam := &mockProtocolProvider{
+		channel: auth.ChannelSteam,
+		kind:    auth.ProtocolQR,
+		silentRefresh: func(_ context.Context, cookies []auth.SavedCookie, _ auth.AcquireOptions) (*auth.Credential, []auth.SavedCookie, error) {
+			refreshCalls.Add(1)
+			if rejectNext.Load() {
+				return nil, nil, errors.New("mock steam refresh_token expired")
+			}
+			if len(cookies) == 0 || cookies[0].Value != "rt-valid-1" {
+				return nil, nil, errors.New("unexpected steam cookies")
+			}
+			return &auth.Credential{
+				Channel:   auth.ChannelSteam,
+				PlayerID:  "76561198012345678",
+				Alias:     "SteamSilentUser",
+				Token:     "webapi-ticket-refreshed",
+				ExpiresAt: time.Now().Add(3 * time.Minute),
+				AuthRoute: auth.RouteProtocol,
+			}, []auth.SavedCookie{
+				{URL: "https://steamcommunity.com/", Name: "steam_refresh_token", Value: "rt-valid-2"},
+			}, nil
+		},
+	}
+	svc.protoAuth.Register(mockSteam)
+
+	acc, _, err := st.UpsertFromOAuth("", &auth.Credential{
+		Channel:   auth.ChannelSteam,
+		PlayerID:  "76561198012345678",
+		Alias:     "SteamSilentUser",
+		Token:     "webapi-ticket-old",
+		ExpiresAt: time.Now().Add(-1 * time.Minute),
+		AuthRoute: auth.RouteProtocol,
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpsertFromOAuth 失败: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// 1. 缺少协议 Cookie 时调用 silent+failOnly 应返回明确的协议失效提示，而非“渠道未注册”
+	if _, err := svc.acquireChannel(ctx, acc.ID, auth.ChannelSteam, true, true, 12); err == nil {
+		t.Fatal("缺少协议 Cookie 时 acquireChannel 应报错")
+	} else if strings.Contains(err.Error(), "渠道未注册") || !strings.Contains(err.Error(), "协议会话已失效") {
+		t.Fatalf("缺少协议 Cookie 时错误信息不符合预期（不应为渠道未注册）: %v", err)
+	}
+	if refreshCalls.Load() != 0 {
+		t.Fatalf("无协议 Cookie 时不应调用 SilentRefresh，实际调用 %d 次", refreshCalls.Load())
+	}
+
+	// 2. 保存协议 Cookie 后，acquireChannel(..., silent=true, failOnly=true) 应通过 tryProtocolSilentRefresh 成功续期
+	if err := st.SaveProtocolCookies(acc.ID, auth.ChannelSteam, []auth.SavedCookie{
+		{URL: "https://steamcommunity.com/", Name: "steam_refresh_token", Value: "rt-valid-1"},
+	}); err != nil {
+		t.Fatalf("SaveProtocolCookies 失败: %v", err)
+	}
+
+	cred, err := svc.acquireChannel(ctx, acc.ID, auth.ChannelSteam, true, true, 12)
+	if err != nil {
+		t.Fatalf("纯协议渠道静默续期应成功: %v", err)
+	}
+	if cred == nil || cred.Token != "webapi-ticket-refreshed" || cred.AuthRoute != auth.RouteProtocol {
+		t.Fatalf("静默续期返回凭证异常: %+v", cred)
+	}
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("期望调用 SilentRefresh 1 次，实际 %d 次", refreshCalls.Load())
+	}
+	updatedCookies, err := st.LoadProtocolCookies(acc.ID, auth.ChannelSteam)
+	if err != nil || len(updatedCookies) != 1 || updatedCookies[0].Value != "rt-valid-2" {
+		t.Fatalf("静默续期后应持久化更新后的协议 Cookie: got=%+v err=%v", updatedCookies, err)
+	}
+
+	// 3. 协议 Cookie 存在但 SilentRefresh 判定失效时，failOnly 应返回协议失效提示而非“渠道未注册”
+	rejectNext.Store(true)
+	if _, err := svc.acquireChannel(ctx, acc.ID, auth.ChannelSteam, true, true, 12); err == nil {
+		t.Fatal("SilentRefresh 失败时 acquireChannel 应报错")
+	} else if strings.Contains(err.Error(), "渠道未注册") || !strings.Contains(err.Error(), "协议会话已失效") {
+		t.Fatalf("SilentRefresh 失败时错误信息不符合预期（不应为渠道未注册）: %v", err)
+	}
+
+	// 4. 非静默调用仅协议渠道时，也应提示仅支持协议扫码而非“渠道未注册”
+	if _, err := svc.acquireChannel(ctx, acc.ID, auth.ChannelSteam, false, false, 0); err == nil {
+		t.Fatal("非静默调用纯协议渠道应返回扫码提示错误")
+	} else if strings.Contains(err.Error(), "渠道未注册") || !strings.Contains(err.Error(), "仅支持协议扫码登录") {
+		t.Fatalf("非静默调用纯协议渠道错误信息不符合预期: %v", err)
+	}
+}
+
+type mockCredProtocolSession struct {
+	mockProtocolSession
+	submitCode func(ctx context.Context, req auth.ProtocolGuardCodeRequest) error
+}
+
+func (m *mockCredProtocolSession) SubmitGuardCode(ctx context.Context, req auth.ProtocolGuardCodeRequest) error {
+	if m.submitCode != nil {
+		return m.submitCode(ctx, req)
+	}
+	return nil
+}
+
+type mockCredProtocolProvider struct {
+	mockProtocolProvider
+	startCredentials func(ctx context.Context, req auth.ProtocolCredentialsRequest, opts auth.AcquireOptions) (auth.ProtocolSession, error)
+}
+
+func (p *mockCredProtocolProvider) StartCredentials(ctx context.Context, req auth.ProtocolCredentialsRequest, opts auth.AcquireOptions) (auth.ProtocolSession, error) {
+	return p.startCredentials(ctx, req, opts)
+}
+
+func TestServiceProtocolCredentialsAndGuardFlow(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore 失败: %v", err)
+	}
+	if _, err := st.SaveConfig(Config{GameDir: t.TempDir()}); err != nil {
+		t.Fatalf("SaveConfig 失败: %v", err)
+	}
+
+	webReg := auth.NewRegistry()
+	auth.RegisterAllWebOAuth(webReg)
+	svc := NewService(st, webReg, tunnel.NewNoopProvider(), runtime.NewManager(st.StubCacheDir()))
+	defer svc.CloseRuntimeTools()
+
+	qrOnlyProv := &mockProtocolProvider{
+		channel: auth.ChannelHuawei,
+		kind:    auth.ProtocolQR,
+	}
+	svc.protoAuth.Register(qrOnlyProv)
+
+	wantCookies := []auth.SavedCookie{
+		{
+			URL:    "https://steamcommunity.com/",
+			Name:   "steam_account_name",
+			Value:  "steam_cred_user",
+			Path:   "/",
+			Secure: true,
+		},
+		{
+			URL:      "https://steamcommunity.com/",
+			Name:     "steam_refresh_token",
+			Value:    "mock-refresh-jwt-cred-001",
+			Path:     "/",
+			Secure:   true,
+			HttpOnly: true,
+		},
+	}
+
+	var gotReq auth.ProtocolCredentialsRequest
+	var gotCode auth.ProtocolGuardCodeRequest
+	credProv := &mockCredProtocolProvider{
+		mockProtocolProvider: mockProtocolProvider{
+			channel: auth.ChannelSteam,
+			kind:    auth.ProtocolQR,
+		},
+		startCredentials: func(_ context.Context, req auth.ProtocolCredentialsRequest, _ auth.AcquireOptions) (auth.ProtocolSession, error) {
+			gotReq = req
+			sess := &mockCredProtocolSession{
+				mockProtocolSession: mockProtocolSession{
+					id:      "stpw-mock-001",
+					channel: auth.ChannelSteam,
+					kind:    auth.ProtocolCredentials,
+					state: auth.ProtocolState{
+						SessionID:     "stpw-mock-001",
+						Channel:       auth.ChannelSteam,
+						Kind:          auth.ProtocolCredentials,
+						Status:        auth.ProtocolStatusNeedGuard,
+						Step:          2,
+						ExpiresAt:     time.Now().Add(5 * time.Minute).Unix(),
+						NeedGuardCode: true,
+						GuardTypes:    []int{3, 4},
+						GuardHint:     "m***@example.com",
+					},
+				},
+			}
+			sess.submitCode = func(_ context.Context, codeReq auth.ProtocolGuardCodeRequest) error {
+				gotCode = codeReq
+				sess.mu.Lock()
+				sess.state.Status = auth.ProtocolStatusConfirmed
+				sess.state.NeedGuardCode = false
+				sess.state.Step = 3
+				sess.state.Cred = &auth.Credential{
+					Channel:   auth.ChannelSteam,
+					PlayerID:  "76561198055555555",
+					Alias:     "SteamCredUser",
+					Token:     "mock-webapi-ticket-cred",
+					ExpiresAt: time.Now().Add(3 * time.Minute),
+				}
+				sess.state.Cookies = append([]auth.SavedCookie(nil), wantCookies...)
+				sess.mu.Unlock()
+				return nil
+			}
+			return sess, nil
+		},
+	}
+	svc.protoAuth.Register(credProv)
+
+	ctx := context.Background()
+
+	// 1. 对仅支持扫码的提供器发起 Mode="credentials" 应返回明确错误
+	if _, err := svc.StartProtocolAuth(ctx, ProtocolAuthStartRequest{
+		Channel:     string(auth.ChannelHuawei),
+		Intent:      "add",
+		Mode:        "credentials",
+		AccountName: "hw_user",
+		Password:    "hw_pass",
+	}); err == nil {
+		t.Fatal("仅支持扫码的渠道调用 Mode=credentials 应返回错误")
+	} else if !strings.Contains(err.Error(), "暂不支持协议账密登录") {
+		t.Fatalf("仅扫码渠道错误提示不符合预期: %v", err)
+	}
+
+	// 2. 发起 Steam 账密协议登录，应返回 NeedGuard 状态及令牌类型/掩码提示
+	startRes, err := svc.StartProtocolAuth(ctx, ProtocolAuthStartRequest{
+		Channel:     string(auth.ChannelSteam),
+		Intent:      "add",
+		Mode:        "credentials",
+		AccountName: "steam_cred_user",
+		Password:    "SuperSecretPwd!",
+	})
+	if err != nil {
+		t.Fatalf("StartProtocolAuth(credentials) 失败: %v", err)
+	}
+	if gotReq.AccountName != "steam_cred_user" || gotReq.Password != "SuperSecretPwd!" {
+		t.Fatalf("StartCredentials 收到参数异常: %+v", gotReq)
+	}
+	if startRes.SessionID != "stpw-mock-001" ||
+		startRes.Status != auth.ProtocolStatusNeedGuard ||
+		startRes.Kind != auth.ProtocolCredentials ||
+		!startRes.NeedGuardCode ||
+		len(startRes.GuardTypes) != 2 || startRes.GuardTypes[0] != 3 || startRes.GuardTypes[1] != 4 ||
+		startRes.GuardHint != "m***@example.com" {
+		t.Fatalf("StartProtocolAuth(credentials) 返回状态异常: %+v", startRes)
+	}
+
+	// 3. 提交二次验证码 "ABCDE"，状态流转至 Confirmed 并携带有效凭证与 Cookie
+	guardRes, err := svc.SubmitProtocolGuardCode(ctx, ProtocolGuardCodeSubmitRequest{
+		SessionID: startRes.SessionID,
+		Code:      "ABCDE",
+	})
+	if err != nil {
+		t.Fatalf("SubmitProtocolGuardCode 失败: %v", err)
+	}
+	if gotCode.Code != "ABCDE" {
+		t.Fatalf("SubmitGuardCode 收到验证码异常: %+v", gotCode)
+	}
+	if guardRes.Status != auth.ProtocolStatusConfirmed || guardRes.NeedGuardCode {
+		t.Fatalf("提交验证码后状态应流转至 Confirmed: %+v", guardRes)
+	}
+
+	// 4. PollProtocolAuth 完成建号落库并持久化 DPAPI 协议 Cookie
+	pollRes, err := svc.PollProtocolAuth(ctx, startRes.SessionID)
+	if err != nil {
+		t.Fatalf("PollProtocolAuth 失败: %v", err)
+	}
+	if pollRes.Status != auth.ProtocolStatusConfirmed || pollRes.Account == nil {
+		t.Fatalf("PollProtocolAuth 未返回已确认落盘账号: %+v", pollRes)
+	}
+	acc := pollRes.Account
+	if acc.Channel != auth.ChannelSteam ||
+		acc.Label != "SteamCredUser" ||
+		!acc.SessionSaved ||
+		len(acc.Bindings) != 1 ||
+		acc.Bindings[0].Alias != "SteamCredUser" ||
+		acc.Bindings[0].AuthRoute != auth.RouteProtocol {
+		t.Fatalf("落盘账号字段异常: %+v", acc)
+	}
+	if !st.HasProtocolCookies(acc.ID, auth.ChannelSteam) {
+		t.Fatal("PollProtocolAuth 落盘后应保存 DPAPI 协议 Cookie")
+	}
+	gotCookies, err := st.LoadProtocolCookies(acc.ID, auth.ChannelSteam)
+	if err != nil {
+		t.Fatalf("LoadProtocolCookies 失败: %v", err)
+	}
+	if len(gotCookies) != len(wantCookies) {
+		t.Fatalf("持久化的 DPAPI 协议 Cookie 数量不一致: got=%d want=%d", len(gotCookies), len(wantCookies))
+	}
+	for i := range wantCookies {
+		if gotCookies[i].Name != wantCookies[i].Name || gotCookies[i].Value != wantCookies[i].Value || gotCookies[i].URL != wantCookies[i].URL {
+			t.Fatalf("DPAPI Cookie[%d] 内容不一致: got=%+v want=%+v", i, gotCookies[i], wantCookies[i])
+		}
+	}
+	accs, err := svc.ListAccounts()
+	if err != nil || len(accs) != 1 || accs[0].ID != acc.ID {
+		t.Fatalf("ListAccounts 结果异常: accs=%+v err=%v", accs, err)
 	}
 }

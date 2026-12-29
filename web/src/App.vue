@@ -256,10 +256,28 @@ async function launchIDs(ids: string[], skipFailed = false, opts?: Omit<LaunchOp
   toast.success(t("messages.launched"));
 }
 
+function getChannelCapability(channel: string): AuthChannelCapability | undefined {
+  return authCapabilities.value.find((c) => c.channel === channel);
+}
+
 function channelPrefersProtocol(channel: string): boolean {
-  const cap = authCapabilities.value.find((c) => c.channel === channel);
-  if (!cap) return false;
+  const cap = getChannelCapability(channel);
+  if (!cap) return channel === "Steam";
   return cap.default_route === "protocol" && cap.routes.some((r) => r.route === "protocol" && r.available);
+}
+
+function hasWebRoute(channel: string): boolean {
+  if (!channel) return false;
+  const cap = getChannelCapability(channel);
+  if (!cap) return channel !== "Steam";
+  return cap.routes.some((r) => r.route === "web" && r.available);
+}
+
+function channelSupportsCredentials(channel: string): boolean {
+  if (!channel) return false;
+  const cap = getChannelCapability(channel);
+  if (!cap) return channel === "Steam";
+  return cap.routes.some((r) => r.route === "protocol" && r.available && Boolean(r.supports_credentials));
 }
 
 function runWebAdd(channel: string) {
@@ -297,7 +315,7 @@ function runWebLogin(id: string, channel?: string) {
 // OAuth 首次建号或为选中账号绑定备用登录渠道（按选中路线分派网页或应用内协议扫码）
 const onAddOrBind = (channel: string, route: AuthRouteKind) => {
   const isBind = addModalMode.value === "bind" && selectedAccount.value;
-  if (route === "protocol") {
+  if (route === "protocol" || !hasWebRoute(channel)) {
     showAdd.value = false;
     protocolQrState.value = {
       show: true,
@@ -395,6 +413,7 @@ async function onProtocolQrCompleted(res: ProtocolAuthState) {
 
 function onProtocolQrFallbackWeb() {
   const { channel, intent, accountId } = protocolQrState.value;
+  if (!hasWebRoute(channel)) return;
   if (intent === "login" && accountId) {
     void runWebLogin(accountId, channel);
   } else if (intent === "bind" && accountId) {
@@ -907,6 +926,8 @@ onUnmounted(() => {
           :channel="protocolQrState.channel"
           :intent="protocolQrState.intent"
           :account-id="protocolQrState.accountId"
+          :allow-web-fallback="hasWebRoute(protocolQrState.channel)"
+          :supports-credentials="channelSupportsCredentials(protocolQrState.channel)"
           @completed="onProtocolQrCompleted"
           @fallback-web="onProtocolQrFallbackWeb"
         />

@@ -61,8 +61,10 @@ func TestProtocolRegistryCapabilities(t *testing.T) {
 	}
 
 	seenHuawei := false
+	seenSteam := false
 	for _, capItem := range caps {
-		if capItem.Channel == ChannelHuawei {
+		switch capItem.Channel {
+		case ChannelHuawei:
 			seenHuawei = true
 			if capItem.DefaultRoute != RouteProtocol {
 				t.Fatalf("Huawei 默认路线应为 protocol，实际 %s", capItem.DefaultRoute)
@@ -76,6 +78,19 @@ func TestProtocolRegistryCapabilities(t *testing.T) {
 			}
 			if r1.Route != RouteWeb || r1.Recommended || !r1.Available {
 				t.Fatalf("Huawei 网页路线描述异常: %+v", r1)
+			}
+			continue
+		case ChannelSteam:
+			seenSteam = true
+			if capItem.DefaultRoute != RouteProtocol {
+				t.Fatalf("Steam 默认路线应为 protocol，实际 %s", capItem.DefaultRoute)
+			}
+			if len(capItem.Routes) != 1 {
+				t.Fatalf("Steam 应仅包含 1 条 protocol 路线，实际 %+v", capItem.Routes)
+			}
+			r0 := capItem.Routes[0]
+			if r0.Route != RouteProtocol || r0.ProtocolKind != ProtocolQR || !r0.Recommended || !r0.Available {
+				t.Fatalf("Steam 协议路线描述异常: %+v", r0)
 			}
 			continue
 		}
@@ -93,6 +108,9 @@ func TestProtocolRegistryCapabilities(t *testing.T) {
 	}
 	if !seenHuawei {
 		t.Fatal("能力清单缺少 Huawei 渠道")
+	}
+	if !seenSteam {
+		t.Fatal("能力清单缺少 Steam 渠道")
 	}
 }
 

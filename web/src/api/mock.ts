@@ -15,6 +15,7 @@ import type {
   LayoutPlanResult,
   ProtocolAuthStartRequest,
   ProtocolAuthState,
+  ProtocolGuardCodeRequest,
   ProvenanceView,
   ReleaseAnnouncement,
   ReleaseCheckResult,
@@ -267,6 +268,11 @@ function nowTimestamp(): string {
 
 const mockAuthCapabilities: AuthChannelCapability[] = [
   {
+    channel: "Steam",
+    default_route: "protocol",
+    routes: [{ route: "protocol", protocol_kind: "qr", supports_credentials: true, recommended: true, available: true }]
+  },
+  {
     channel: "Huawei",
     default_route: "protocol",
     routes: [
@@ -274,7 +280,7 @@ const mockAuthCapabilities: AuthChannelCapability[] = [
       { route: "web", available: true }
     ]
   },
-  ...["Steam", "Google", "Apple", "Facebook", "Nintendo", "Sony", "Twitch"].map(
+  ...["Google", "Apple", "Facebook", "Nintendo", "Sony", "Twitch"].map(
     (channel): AuthChannelCapability => ({
       channel,
       default_route: "web",
@@ -286,6 +292,7 @@ const mockAuthCapabilities: AuthChannelCapability[] = [
 interface MockProtocolSession {
   state: ProtocolAuthState;
   polls: number;
+  mode: "qr" | "credentials";
 }
 
 const mockProtocolSessions = new Map<string, MockProtocolSession>();
@@ -1258,6 +1265,31 @@ export async function handleMockRequest(method: string, path: string, body?: unk
   }
   if (cleanPath === "/api/auth/protocol/start" && method === "POST") {
     const req = (body || {}) as ProtocolAuthStartRequest;
+    const mode = req.mode === "credentials" ? "credentials" : "qr";
+    if (mode === "credentials") {
+      if (!req.account_name?.trim() || !req.password) {
+        throw new Error("请输入 Steam 账号名称和密码");
+      }
+      if (req.password === "bad") {
+        throw new Error("账号或密码错误");
+      }
+      const sessionId = "cred-" + Math.random().toString(36).slice(2, 10);
+      const state: ProtocolAuthState = {
+        session_id: sessionId,
+        channel: req.channel || "Steam",
+        kind: "credentials",
+        intent: req.intent || "add",
+        account_id: req.account_id,
+        status: "need_guard",
+        step: 2,
+        need_guard_code: true,
+        guard_types: [3, 4],
+        guard_hint: "",
+        expires_at: Math.floor(Date.now() / 1000) + 180
+      };
+      mockProtocolSessions.set(sessionId, { state, polls: 0, mode });
+      return { ...state };
+    }
     const sessionId = "qr-" + Math.random().toString(36).slice(2, 10);
     const state: ProtocolAuthState = {
       session_id: sessionId,
@@ -1271,8 +1303,29 @@ export async function handleMockRequest(method: string, path: string, body?: unk
       qr_content: `https://mock.sky-launcher.local/qr/${sessionId}`,
       expires_at: Math.floor(Date.now() / 1000) + 180
     };
-    mockProtocolSessions.set(sessionId, { state, polls: 0 });
+    mockProtocolSessions.set(sessionId, { state, polls: 0, mode });
     return { ...state };
+  }
+  if (cleanPath === "/api/auth/protocol/guard" && method === "POST") {
+    const req = (body || {}) as ProtocolGuardCodeRequest;
+    const entry = req.session_id ? mockProtocolSessions.get(req.session_id) : undefined;
+    if (!entry) {
+      throw new Error("Mock session not found or expired");
+    }
+    const code = (req.code || "").trim();
+    if (code.length < 4 || code === "00000") {
+      throw new Error("Steam 令牌验证码无效，请重新输入");
+    }
+    const res = finalizeMockProtocolAuth(entry.state);
+    entry.state = {
+      ...entry.state,
+      status: "confirmed",
+      step: 3,
+      need_guard_code: false,
+      account: res.account,
+      duplicate_of: res.duplicate_of
+    };
+    return { ...entry.state };
   }
   if (cleanPath === "/api/auth/protocol/poll" && method === "GET") {
     const query = path.includes("?") ? path.slice(path.indexOf("?") + 1) : "";
@@ -1288,6 +1341,25 @@ export async function handleMockRequest(method: string, path: string, body?: unk
         step: 1,
         error_msg: "Mock session not found or expired"
       } as ProtocolAuthState;
+    }
+    if (entry.mode === "credentials") {
+      if (entry.state.status === "need_guard" || entry.state.status === "exchanging") {
+        entry.polls += 1;
+        if (entry.polls >= 12) {
+          const res = finalizeMockProtocolAuth(entry.state);
+          entry.state = {
+            ...entry.state,
+            status: "confirmed",
+            step: 3,
+            need_guard_code: false,
+            account: res.account,
+            duplicate_of: res.duplicate_of
+          };
+        } else if (entry.polls >= 10) {
+          entry.state = { ...entry.state, status: "exchanging", step: 2 };
+        }
+      }
+      return { ...entry.state };
     }
     if (entry.state.status === "waiting" || entry.state.status === "scanned" || entry.state.status === "exchanging") {
       entry.polls += 1;

@@ -276,6 +276,13 @@ func buildUIHandler(svc *core.Service, tun tunnel.Provider, onAgreementAccepted 
 		PollProtocolAuth: func(c context.Context, sessionID string) (any, error) {
 			return svc.PollProtocolAuth(c, sessionID)
 		},
+		SubmitProtocolGuard: func(c context.Context, raw json.RawMessage) (any, error) {
+			var req core.ProtocolGuardCodeSubmitRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+			return svc.SubmitProtocolGuardCode(c, req)
+		},
 		CancelProtocolAuth: svc.CancelProtocolAuth,
 		ListInstances: func() any { return svc.ListInstances() },
 		StopInstance:  svc.StopInstance,

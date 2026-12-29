@@ -142,7 +142,8 @@ func (s *Service) LaunchAccountsWithOptions(ctx context.Context, opts LaunchOpti
 			preps[i].err = errors.New("当前设置为仅原版 Steam 模式，请先启动 Steam 客户端")
 			continue
 		}
-		useStub := cfg.SteamMode == SteamModeStub || (cfg.SteamMode != SteamModeNative && !steamSt.LoggedIn)
+		// 协议扫码添加的 Steam 账号在自动模式下优先走免 Steam 桩 + Vtable Hook，避免与本机已登录 Steam 客户端冲突。
+		useStub := cfg.SteamMode == SteamModeStub || (cfg.SteamMode != SteamModeNative && (!steamSt.LoggedIn || acc.Channel == auth.ChannelSteam))
 		netProf, tErr := s.tunnel.Prepare(ctx, acc.ID)
 		if tErr != nil {
 			preps[i].err = fmt.Errorf("准备加速隧道失败: %w", tErr)

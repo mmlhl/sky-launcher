@@ -67,3 +67,23 @@ func handleProtocolAuthCancel(hooks Hooks) http.HandlerFunc {
 		writeJSON(w, http.StatusOK, Response{OK: true})
 	}
 }
+
+func handleProtocolAuthGuard(hooks Hooks) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if hooks.SubmitProtocolGuard == nil {
+			writeJSON(w, http.StatusNotImplemented, Response{OK: false, Code: "ERR_INTERNAL", Error: "unconfigured"})
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, Response{OK: false, Error: err.Error()})
+			return
+		}
+		data, err := hooks.SubmitProtocolGuard(r.Context(), json.RawMessage(raw))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, Response{OK: false, Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, Response{OK: true, Data: data})
+	}
+}

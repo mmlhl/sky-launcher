@@ -159,6 +159,7 @@ export type AuthRouteKind = "protocol" | "web";
 export interface AuthRouteDescriptor {
   route: AuthRouteKind;
   protocol_kind?: string;
+  supports_credentials?: boolean;
   recommended?: boolean;
   available: boolean;
 }
@@ -173,6 +174,15 @@ export interface ProtocolAuthStartRequest {
   channel: string;
   intent: "add" | "bind" | "login";
   account_id?: string;
+  mode?: "qr" | "credentials";
+  account_name?: string;
+  password?: string;
+}
+
+export interface ProtocolGuardCodeRequest {
+  session_id: string;
+  code: string;
+  code_type?: number;
 }
 
 export interface ProtocolAuthState {
@@ -181,11 +191,14 @@ export interface ProtocolAuthState {
   kind: string;
   intent: "add" | "bind" | "login";
   account_id?: string;
-  status: "waiting" | "scanned" | "exchanging" | "confirmed" | "expired" | "failed" | "canceled";
+  status: "waiting" | "scanned" | "need_guard" | "exchanging" | "confirmed" | "expired" | "failed" | "canceled";
   step: number;
   qr_data_url?: string;
   qr_content?: string;
   expires_at?: number;
+  need_guard_code?: boolean;
+  guard_types?: number[];
+  guard_hint?: string;
   error_code?: string;
   error_msg?: string;
   account?: Account;
@@ -628,6 +641,10 @@ export function getAuthCapabilities(): Promise<{ channels: AuthChannelCapability
 
 export function startProtocolAuth(req: ProtocolAuthStartRequest): Promise<ProtocolAuthState> {
   return apiPost<ProtocolAuthState>("/api/auth/protocol/start", req);
+}
+
+export function submitProtocolGuardCode(req: ProtocolGuardCodeRequest): Promise<ProtocolAuthState> {
+  return apiPost<ProtocolAuthState>("/api/auth/protocol/guard", req);
 }
 
 export function pollProtocolAuth(sessionId: string): Promise<ProtocolAuthState> {

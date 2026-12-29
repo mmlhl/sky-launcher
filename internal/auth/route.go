@@ -24,6 +24,8 @@ type ProtocolKind string
 const (
 	// ProtocolQR 表示应用内展示二维码、手机扫码确认的纯 HTTP 协议流程。
 	ProtocolQR ProtocolKind = "qr"
+	// ProtocolCredentials 表示应用内通过官方公钥加密提交账密与二次验证码的纯协议流程。
+	ProtocolCredentials ProtocolKind = "credentials"
 )
 
 // ProtocolStatus 描述协议登录会话的实时状态。
@@ -32,6 +34,7 @@ type ProtocolStatus string
 const (
 	ProtocolStatusWaiting    ProtocolStatus = "waiting"
 	ProtocolStatusScanned    ProtocolStatus = "scanned"
+	ProtocolStatusNeedGuard  ProtocolStatus = "need_guard"
 	ProtocolStatusExchanging ProtocolStatus = "exchanging"
 	ProtocolStatusConfirmed  ProtocolStatus = "confirmed"
 	ProtocolStatusExpired    ProtocolStatus = "expired"
@@ -41,10 +44,11 @@ const (
 
 // RouteDescriptor 描述单个渠道支持的一条登录路线，由后端统一声明供前端动态渲染。
 type RouteDescriptor struct {
-	Route        RouteKind    `json:"route"`
-	ProtocolKind ProtocolKind `json:"protocol_kind,omitempty"`
-	Recommended  bool         `json:"recommended,omitempty"`
-	Available    bool         `json:"available"`
+	Route               RouteKind    `json:"route"`
+	ProtocolKind        ProtocolKind `json:"protocol_kind,omitempty"`
+	SupportsCredentials bool         `json:"supports_credentials,omitempty"`
+	Recommended         bool         `json:"recommended,omitempty"`
+	Available           bool         `json:"available"`
 }
 
 // ChannelCapability 描述单个渠道支持的全部登录路线及默认推荐路线。
@@ -68,27 +72,47 @@ type SavedCookie struct {
 
 // ProtocolState 描述协议登录会话的一次状态快照。
 type ProtocolState struct {
-	SessionID string         `json:"session_id"`
-	Channel   Channel        `json:"channel"`
-	Kind      ProtocolKind   `json:"kind"`
-	Status    ProtocolStatus `json:"status"`
-	Step      int            `json:"step"`
-	QRDataURL string         `json:"qr_data_url,omitempty"`
-	QRContent string         `json:"qr_content,omitempty"`
-	ExpiresAt int64          `json:"expires_at,omitempty"`
-	ErrorCode string         `json:"error_code,omitempty"`
-	ErrorMsg  string         `json:"error_msg,omitempty"`
-	Cred      *Credential    `json:"-"`
-	Cookies   []SavedCookie  `json:"-"`
+	SessionID     string         `json:"session_id"`
+	Channel       Channel        `json:"channel"`
+	Kind          ProtocolKind   `json:"kind"`
+	Status        ProtocolStatus `json:"status"`
+	Step          int            `json:"step"`
+	QRDataURL     string         `json:"qr_data_url,omitempty"`
+	QRContent     string         `json:"qr_content,omitempty"`
+	ExpiresAt     int64          `json:"expires_at,omitempty"`
+	NeedGuardCode bool           `json:"need_guard_code,omitempty"`
+	GuardTypes    []int          `json:"guard_types,omitempty"`
+	GuardHint     string         `json:"guard_hint,omitempty"`
+	ErrorCode     string         `json:"error_code,omitempty"`
+	ErrorMsg      string         `json:"error_msg,omitempty"`
+	Cred          *Credential    `json:"-"`
+	Cookies       []SavedCookie  `json:"-"`
 }
 
-// ProtocolSession 代表一个正在进行的协议登录会话（例如一次扫码流程）。
+// ProtocolCredentialsRequest 描述纯协议账密登录提交的参数（仅在内存 RSA 加密直传，绝不落盘或写日志）。
+type ProtocolCredentialsRequest struct {
+	AccountName string `json:"account_name"`
+	Password    string `json:"password"`
+}
+
+// ProtocolGuardCodeRequest 描述二次验证码提交参数（如 Steam 邮箱码=2、手机令牌码=3）。
+type ProtocolGuardCodeRequest struct {
+	Code     string `json:"code"`
+	CodeType int    `json:"code_type"`
+}
+
+// ProtocolSession 代表一个正在进行的协议登录会话（例如一次扫码或账密流程）。
 type ProtocolSession interface {
 	ID() string
 	Channel() Channel
 	Kind() ProtocolKind
 	State() ProtocolState
 	Cancel()
+}
+
+// GuardCodeSubmitter 表示进行中的协议会话支持提交邮箱或令牌二次验证码。
+type GuardCodeSubmitter interface {
+	SubmitGuardCode(ctx context.Context, req ProtocolGuardCodeRequest) error
 }
 
 // ProtocolProvider 定义单个渠道的纯 HTTP 协议登录提供器契约。
@@ -98,6 +122,11 @@ type ProtocolProvider interface {
 	Kind() ProtocolKind
 	Start(ctx context.Context, opts AcquireOptions) (ProtocolSession, error)
 	SilentRefresh(ctx context.Context, cookies []SavedCookie, opts AcquireOptions) (*Credential, []SavedCookie, error)
+}
+
+// CredentialsProtocolProvider 表示渠道除扫码外，还支持应用内纯协议账密登录。
+type CredentialsProtocolProvider interface {
+	StartCredentials(ctx context.Context, req ProtocolCredentialsRequest, opts AcquireOptions) (ProtocolSession, error)
 }
 
 // ProtocolRegistry 管理已接入协议路线的渠道提供器。
@@ -191,11 +220,13 @@ func (r *ProtocolRegistry) Capabilities(webReg *Registry) []ChannelCapability {
 		defaultRoute := RouteWeb
 		if hasProto {
 			defaultRoute = RouteProtocol
+			_, hasCreds := proto.(CredentialsProtocolProvider)
 			routes = append(routes, RouteDescriptor{
-				Route:        RouteProtocol,
-				ProtocolKind: proto.Kind(),
-				Recommended:  true,
-				Available:    true,
+				Route:               RouteProtocol,
+				ProtocolKind:        proto.Kind(),
+				SupportsCredentials: hasCreds,
+				Recommended:         true,
+				Available:           true,
 			})
 		}
 		if hasWeb {
@@ -222,10 +253,11 @@ func hasWebChannel(reg *Registry, ch Channel) bool {
 	return ok
 }
 
-// RegisterDefaultProtocols 注册当前已实现的协议登录渠道（目前为华为纯 HTTP 扫码）。
+// RegisterDefaultProtocols 注册当前已实现的协议登录渠道（华为纯 HTTP 扫码、Steam 纯协议扫码）。
 func RegisterDefaultProtocols(reg *ProtocolRegistry) {
 	if reg == nil {
 		return
 	}
 	reg.Register(NewHuaweiQRProtocolProvider())
+	reg.Register(NewSteamQRProtocolProvider())
 }

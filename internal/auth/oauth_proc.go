@@ -91,11 +91,13 @@ func (p *WebOAuthProvider) Acquire(ctx context.Context, opts AcquireOptions) (*C
 	}, nil
 }
 
-// RegisterAllWebOAuth 将 TGC 官方支持的全 8 个渠道注册到 Registry。
+// RegisterAllWebOAuth 将 TGC 网页中转可用的 7 个渠道注册到 Registry。
+// 注：Steam 的 TGC OpenID 网页回调（oauth_redirect）目前在服务端固定返回 invalid_code，
+// 因此 Steam 统一走纯 Go 协议扫码 + CM WebApi 票据（SteamQRProtocolProvider），不再暴露失效的网页入口。
 func RegisterAllWebOAuth(reg *Registry) {
 	for _, ch := range []Channel{
 		ChannelHuawei, ChannelGoogle, ChannelApple, ChannelFacebook,
-		ChannelNintendo, ChannelSony, ChannelTwitch, ChannelSteam,
+		ChannelNintendo, ChannelSony, ChannelTwitch,
 	} {
 		reg.Register(NewWebOAuthProvider(ch))
 	}

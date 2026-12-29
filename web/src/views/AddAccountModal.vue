@@ -28,6 +28,13 @@ const channels = ["Steam", "Huawei", "Google", "Apple", "Facebook", "Nintendo", 
 function getCapability(ch: string): AuthChannelCapability {
   const found = props.capabilities?.find((c) => c.channel === ch);
   if (found && found.routes?.length) return found;
+  if (ch === "Steam") {
+    return {
+      channel: ch,
+      default_route: "protocol",
+      routes: [{ route: "protocol", protocol_kind: "qr", recommended: true, available: true }]
+    };
+  }
   return {
     channel: ch,
     default_route: "web",
@@ -135,7 +142,7 @@ onUnmounted(() => window.removeEventListener("keydown", onEsc));
             >
               <ChannelIcon :channel="ch" :size="16" tinted />
               <span class="ch-lbl">
-                {{ ch }}<span v-if="hasProtocolRoute(ch)" class="ch-sub"> · {{ t("accounts.protocolQrTag") }}</span><span v-else-if="ch === 'Steam'" class="ch-sub"> · {{ t("steam.webQrTag") }}</span><span v-if="isCloudLinked(ch)" class="ch-sub"> · {{ t("accounts.cloudLinkedShort") }}</span>
+                {{ ch }}<span v-if="hasProtocolRoute(ch)" class="ch-sub"> · {{ t("accounts.protocolQrTag") }}</span><span v-if="isCloudLinked(ch)" class="ch-sub"> · {{ t("accounts.cloudLinkedShort") }}</span>
               </span>
             </button>
           </div>
@@ -166,7 +173,11 @@ onUnmounted(() => window.removeEventListener("keydown", onEsc));
             </div>
           </template>
           <p v-else class="route-single-hint">
-            {{ t("accounts.routeWebOnlyHint") }}
+            {{
+              availableRoutes[0]?.route === "protocol"
+                ? t("accounts.routeProtocolOnlyHint")
+                : t("accounts.routeWebOnlyHint")
+            }}
           </p>
         </div>
 

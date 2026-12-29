@@ -28,9 +28,10 @@ type Hooks struct {
 	DeleteAccount     func(id string) error
 	LoginAccount       func(ctx context.Context, id, channel string, silent bool) error
 	AuthCapabilities   func() any
-	StartProtocolAuth  func(ctx context.Context, raw json.RawMessage) (any, error)
-	PollProtocolAuth   func(ctx context.Context, sessionID string) (any, error)
-	CancelProtocolAuth func(sessionID string)
+	StartProtocolAuth   func(ctx context.Context, raw json.RawMessage) (any, error)
+	PollProtocolAuth    func(ctx context.Context, sessionID string) (any, error)
+	SubmitProtocolGuard func(ctx context.Context, raw json.RawMessage) (any, error)
+	CancelProtocolAuth  func(sessionID string)
 	ListInstances     func() any
 	Launch            func(ctx context.Context, raw json.RawMessage) (any, error)
 	StopInstance      func(ctx context.Context, id string) error
@@ -114,6 +115,7 @@ func NewHandler(hooks Hooks) http.Handler {
 	mux.HandleFunc("GET /api/auth/capabilities", handleAuthCapabilities(hooks))
 	mux.HandleFunc("POST /api/auth/protocol/start", handleProtocolAuthStart(hooks))
 	mux.HandleFunc("GET /api/auth/protocol/poll", handleProtocolAuthPoll(hooks))
+	mux.HandleFunc("POST /api/auth/protocol/guard", handleProtocolAuthGuard(hooks))
 	mux.HandleFunc("POST /api/auth/protocol/cancel", handleProtocolAuthCancel(hooks))
 
 	mux.HandleFunc("GET /api/instances", handleListInstances(hooks))

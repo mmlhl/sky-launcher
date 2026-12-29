@@ -223,6 +223,9 @@ func (s *Service) AddAccountByOAuth(ctx context.Context, chName string) (AddAcco
 	ch := auth.Channel(chName)
 	prov, ok := s.auth.Get(ch)
 	if !ok {
+		if s.protoAuth.Has(ch) {
+			return AddAccountResult{}, fmt.Errorf("%s 仅支持协议扫码登录，请使用扫码路线", chName)
+		}
 		return AddAccountResult{}, fmt.Errorf("不支持的渠道: %s", chName)
 	}
 	nonce := randomHex4()
@@ -260,12 +263,27 @@ func (s *Service) BindChannelByOAuth(ctx context.Context, accountID, chName stri
 	ch := auth.Channel(chName)
 	prov, ok := s.auth.Get(ch)
 	if !ok {
+		if s.protoAuth.Has(ch) {
+			return Account{}, fmt.Errorf("%s 仅支持协议扫码登录，请使用扫码路线", chName)
+		}
 		return Account{}, fmt.Errorf("不支持的渠道: %s", chName)
 	}
-	if _, err := s.findAccount(accountID); err != nil {
+	accBefore, err := s.findAccount(accountID)
+	if err != nil {
 		return Account{}, err
 	}
 	profDir := s.store.ProfileDir(accountID, ch)
+	// 若目标渠道尚未在本机授权成功，先清理上次失败可能残留的半成品 Cookie（如失效 sessionid / 风控标记），避免干扰本次登录。
+	alreadyAuthorized := false
+	for _, b := range accBefore.Bindings {
+		if b.Channel == ch && (b.Authorized || b.LastLoginAt != "") {
+			alreadyAuthorized = true
+			break
+		}
+	}
+	if !alreadyAuthorized {
+		_ = os.RemoveAll(profDir)
+	}
 	proxyURL := s.resolveOAuthProxy(ctx, "oauth-bind-"+accountID)
 	cred, err := prov.Acquire(ctx, auth.AcquireOptions{
 		ProfileDir: profDir,
@@ -419,10 +437,10 @@ func (s *Service) resolveOAuthProxy(ctx context.Context, key string) string {
 	if cfg, err := s.store.LoadConfig(); err == nil && cfg.OAuthProxy != "" {
 		return cfg.OAuthProxy
 	}
-	if netProf, err := s.tunnel.Prepare(ctx, key); err == nil {
+	if netProf, err := s.tunnel.Prepare(ctx, key); err == nil && netProf.HTTPProxy != "" {
 		return netProf.HTTPProxy
 	}
-	return ""
+	return win.SystemHTTPProxy()
 }
 
 func (s *Service) findAccount(id string) (Account, error) {
@@ -462,11 +480,23 @@ func (s *Service) resolveTgcProfileBestEffort(ctx context.Context, cred *auth.Cr
 }
 
 func (s *Service) acquireChannel(ctx context.Context, accountID string, ch auth.Channel, silent, failOnly bool, silentSec int) (*auth.Credential, error) {
+	profDir := s.store.ProfileDir(accountID, ch)
+	proxyURL := s.resolveOAuthProxy(ctx, "oauth-"+accountID)
+	if silent {
+		if cred, ok := s.tryProtocolSilentRefresh(ctx, accountID, ch, proxyURL); ok {
+			return cred, nil
+		}
+		if failOnly && !win.HasSavedCookies(profDir) && s.protoAuth.Has(ch) {
+			return nil, fmt.Errorf("%s 协议会话已失效，请重新扫码登录", ch)
+		}
+	}
 	prov, ok := s.auth.Get(ch)
 	if !ok {
+		if s.protoAuth.Has(ch) {
+			return nil, fmt.Errorf("%s 仅支持协议扫码登录，请重新扫码授权", ch)
+		}
 		return nil, fmt.Errorf("渠道未注册: %s", ch)
 	}
-	profDir := s.store.ProfileDir(accountID, ch)
 	// 若该渠道尚未成功授权过，清理上次失败可能残留的脏 Cookie（如 Akamai 风控标记），避免污染本次登录。
 	if !silent {
 		if acc, fErr := s.findAccount(accountID); fErr == nil {
@@ -476,15 +506,6 @@ func (s *Service) acquireChannel(ctx context.Context, accountID string, ch auth.
 					break
 				}
 			}
-		}
-	}
-	proxyURL := s.resolveOAuthProxy(ctx, "oauth-"+accountID)
-	if silent {
-		if cred, ok := s.tryProtocolSilentRefresh(ctx, accountID, ch, proxyURL); ok {
-			return cred, nil
-		}
-		if failOnly && !win.HasSavedCookies(profDir) && s.protoAuth.Has(ch) {
-			return nil, fmt.Errorf("%s 协议会话已失效，请重新扫码登录", ch)
 		}
 	}
 	cred, err := prov.Acquire(ctx, auth.AcquireOptions{

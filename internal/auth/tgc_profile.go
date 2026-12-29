@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"sky-launcher/internal/netdns"
 )
 
 const (
@@ -396,11 +398,13 @@ func resolveTgcProfileWithEndpoint(
 	req.Header.Set("X-Session-ID", sessionID)
 	req.Header.Set("x-sky-build-access-key", info.AccessKey)
 
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-	}
+	transport := netdns.NewTransport()
 	if strings.TrimSpace(proxyURL) != "" {
-		u, err := url.Parse(strings.TrimSpace(proxyURL))
+		rawProxy := strings.TrimSpace(proxyURL)
+		if !strings.Contains(rawProxy, "://") {
+			rawProxy = "http://" + rawProxy
+		}
+		u, err := url.Parse(rawProxy)
 		if err != nil {
 			return nil, fmt.Errorf("解析代理地址失败: %w", err)
 		}

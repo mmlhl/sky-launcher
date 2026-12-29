@@ -19,9 +19,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// mobileOAuthUserAgent 使用标准 Android Chrome 移动版 UA（不含 wv），避免 Google 拦截并让各渠道渲染手机版页面。
-const mobileOAuthUserAgent = "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
-
 const (
 	wmDestroy        = 0x0002
 	wmMove           = 0x0003
@@ -30,7 +27,6 @@ const (
 	wmClose          = 0x0010
 	wmMoving         = 0x0216
 	wmAppDispatch    = 0x8001
-	wsOverlappedWin  = 0x00CF0000
 	wsVisible        = 0x10000000
 	idcArrow         = 32512
 	colorWindowFrame = 5
@@ -79,11 +75,16 @@ type winMsg struct {
 }
 
 type oauthWinState struct {
-	hwnd     uintptr
-	chromium *edge.Chromium
-	wvPtr    unsafe.Pointer
-	mu       sync.Mutex
-	queue    []func()
+	hwnd        uintptr
+	webHost     uintptr
+	chromium    *edge.Chromium
+	wvPtr       unsafe.Pointer
+	mu          sync.Mutex
+	queue       []func()
+	titleMu     sync.Mutex
+	title       string
+	hoverBtn    int
+	mouseTrack  bool
 }
 
 func (s *oauthWinState) dispatch(fn func()) {
@@ -113,15 +114,75 @@ func oauthWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	oauthActiveWindowMu.Unlock()
 
 	switch msg {
+	case wmNcCalcSizeMsg:
+		if wParam != 0 {
+			return 0
+		}
+		r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
+		return r
+	case wmNcHitTestMsg:
+		return oauthNcHitTest(hwnd, lParam)
+	case wmEraseBkgndMsg:
+		return 1
+	case wmPaintMsg:
+		paintOAuthFrame(st)
+		return 0
+	case wmMouseMoveMsg:
+		if st != nil {
+			x := int32(int16(lParam & 0xFFFF))
+			y := int32(int16((lParam >> 16) & 0xFFFF))
+			btn := oauthHitButton(hwnd, x, y)
+			if !st.mouseTrack {
+				st.mouseTrack = true
+				tme := oauthTrackMouseEvent{
+					cbSize:    uint32(unsafe.Sizeof(oauthTrackMouseEvent{})),
+					dwFlags:   tmeLeaveFlag,
+					hwndTrack: hwnd,
+				}
+				_, _, _ = procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
+			}
+			if btn != st.hoverBtn {
+				st.hoverBtn = btn
+				var cr rect
+				if ret, _, _ := procGetClientRectWin.Call(hwnd, uintptr(unsafe.Pointer(&cr))); ret != 0 {
+					bar := rect{Left: 0, Top: 0, Right: cr.Right, Bottom: oauthTitleBarHeight(hwnd)}
+					_, _, _ = procInvalidate.Call(hwnd, uintptr(unsafe.Pointer(&bar)), 0)
+				}
+			}
+		}
+		return 0
+	case wmMouseLeaveMsg:
+		if st != nil {
+			st.mouseTrack = false
+			if st.hoverBtn != oauthBtnNone {
+				st.hoverBtn = oauthBtnNone
+				var cr rect
+				if ret, _, _ := procGetClientRectWin.Call(hwnd, uintptr(unsafe.Pointer(&cr))); ret != 0 {
+					bar := rect{Left: 0, Top: 0, Right: cr.Right, Bottom: oauthTitleBarHeight(hwnd)}
+					_, _, _ = procInvalidate.Call(hwnd, uintptr(unsafe.Pointer(&bar)), 0)
+				}
+			}
+		}
+		return 0
+	case wmLButtonUpMsg:
+		if st != nil {
+			x := int32(int16(lParam & 0xFFFF))
+			y := int32(int16((lParam >> 16) & 0xFFFF))
+			switch oauthHitButton(hwnd, x, y) {
+			case oauthBtnMin:
+				_, _, _ = procShowWindow.Call(hwnd, swMinimize)
+			case oauthBtnClose:
+				_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
+			}
+		}
+		return 0
 	case wmMove, wmMoving:
 		if st != nil && st.chromium != nil {
 			_ = st.chromium.NotifyParentWindowPositionChanged()
 		}
 		return 0
 	case wmSize:
-		if st != nil && st.chromium != nil {
-			st.chromium.Resize()
-		}
+		layoutOAuthWebHost(st)
 		return 0
 	case wmActivate:
 		if wParam != 0 && st != nil && st.chromium != nil {
@@ -186,11 +247,6 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 	args := []string{
 		"--disable-blink-features=AutomationControlled",
 	}
-	// 仅华为需显式移动 UA 以切换手机版页面；任天堂/谷歌/索尼等均采用响应式布局且有 Akamai/风控校验，
-	// 必须保持与原生 WebView2 完全一致的启动参数与指纹（缓存体积统一由退出后的 SlimWebViewProfile 清理控制）。
-	if useMobileUserAgent(cfg.Channel) {
-		args = append(args, `--user-agent="`+mobileOAuthUserAgent+`"`)
-	}
 	if cfg.ProxyURL != "" {
 		args = append(args, "--proxy-server="+cfg.ProxyURL)
 	}
@@ -199,13 +255,15 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 	winW, winH := oauthWindowSize(cfg.Channel)
 	ox, oy, ow, oh := ScaleWindowToWorkArea(winW, winH)
 	className, hInst := registerOAuthWindowClass()
-	titlePtr, _ := syscall.UTF16PtrFromString("Sky OAuth - " + cfg.Channel)
-	style := uintptr(wsOverlappedWin)
+	titleText := "Sky OAuth - " + cfg.Channel
+	titlePtr, _ := syscall.UTF16PtrFromString(titleText)
+	// 使用无边框 WS_POPUP + WS_THICKFRAME 配合纯 GDI 深色自绘顶栏，彻底杜绝浅色系统下系统标题栏反白及文字黑底块问题。
+	style := uintptr(wsPopup | wsThickFrame | wsMinimizeBoxStyle | wsClipChildren)
 	if !cfg.Silent {
 		style |= wsVisible
 	}
 	hwnd, _, _ := procCreateWindowExW.Call(
-		0,
+		wsExAppwindow,
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(titlePtr)),
 		style,
@@ -219,18 +277,17 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 		return "", errors.New("创建 OAuth 窗口失败")
 	}
 
-	ApplyDarkTitleBar(hwnd)
+	disableNonClientFrame(hwnd)
 	ApplyAppIcon(hwnd)
-	if cfg.Silent {
-		HideWindow(hwnd)
-	} else {
-		_, _, _ = procShowWindow.Call(hwnd, swShow)
-		_, _, _ = procUpdateWindow.Call(hwnd)
+	webHost := createOAuthWebHost(hwnd)
+	if webHost == 0 {
+		_, _, _ = procDestroyWindow.Call(hwnd)
+		return "", errors.New("创建 OAuth 内容宿主窗口失败")
 	}
 
 	chromium := edge.NewChromium()
 	chromium.DataPath = filepath.Clean(cfg.ProfileDir)
-	st := &oauthWinState{hwnd: hwnd, chromium: chromium}
+	st := &oauthWinState{hwnd: hwnd, webHost: webHost, chromium: chromium, title: titleText}
 
 	oauthActiveWindowMu.Lock()
 	oauthActiveWindowState = st
@@ -242,6 +299,13 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 		}
 		oauthActiveWindowMu.Unlock()
 	}()
+
+	if cfg.Silent {
+		HideWindow(hwnd)
+	} else {
+		_, _, _ = procShowWindow.Call(hwnd, swShow)
+		_, _, _ = procUpdateWindow.Call(hwnd)
+	}
 
 	var once sync.Once
 	doneCh := make(chan struct{})
@@ -266,7 +330,7 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 				// COREWEBVIEW2_WEB_ERROR_STATUS: 1=CN_INVALID, 2=EXPIRED, 4=REVOKED, 5=CERT_INVALID
 				if !cfg.Silent && (errCode == 1 || errCode == 2 || errCode == 4 || errCode == 5) {
 					st.dispatch(func() {
-						SetWindowTitle(hwnd, "Sky OAuth - "+cfg.Channel+" · 证书/代理异常，请检查代理规则或设置登录代理")
+						setOAuthFrameTitle(st, "Sky OAuth - "+cfg.Channel+" · 证书/代理异常，请检查代理规则或设置登录代理")
 					})
 				}
 			}
@@ -288,7 +352,7 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 				Logf("[oauth:%s] %s", cfg.Channel, env.Stage)
 				if !cfg.Silent {
 					st.dispatch(func() {
-						SetWindowTitle(hwnd, "Sky OAuth - "+cfg.Channel+" · "+env.Stage)
+						setOAuthFrameTitle(st, "Sky OAuth - "+cfg.Channel+" · "+env.Stage)
 					})
 				}
 			}
@@ -322,7 +386,7 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 		}
 	}
 
-	if !chromium.Embed(hwnd) {
+	if !chromium.Embed(webHost) {
 		_, _, _ = procDestroyWindow.Call(hwnd)
 		return "", errors.New("初始化 OAuth WebView2 失败")
 	}
@@ -330,15 +394,12 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 		_ = settings.PutAreDefaultContextMenusEnabled(false)
 		_ = settings.PutAreDevToolsEnabled(false)
 	}
-	chromium.Resize()
+	layoutOAuthWebHost(st)
 	if !cfg.Silent {
 		chromium.Focus()
 	}
 	if wv := getCoreWebView2FromController(chromium.GetController()); wv != nil {
 		atomic.StorePointer(&st.wvPtr, wv)
-		if useMobileUserAgent(cfg.Channel) {
-			enableMobileEmulation(wv)
-		}
 	}
 
 	chromium.Init(oauthInitScript())
@@ -412,23 +473,7 @@ func oauthInitScript() string {
   } catch (e) {}
 
   if (location.href.indexOf("https://live.radiance.thatgamecompany.com/account/auth/oauth_signin") === 0) {
-    // Steam OpenID 中转页自带 &mobileminimal=1 会隐藏右侧二维码，仅在中转域名移除该展示参数以启用网页扫码登录。
-    var fixSteamRefresh = function() {
-      var metas = document.querySelectorAll('meta[http-equiv="Refresh"], meta[http-equiv="refresh"]');
-      for (var i = 0; i < metas.length; i++) {
-        var c = metas[i].getAttribute("content") || "";
-        var m = c.match(/URL=(.+)$/i);
-        if (m && m[1] && m[1].indexOf("steamcommunity.com/openid/login") >= 0 && m[1].indexOf("mobileminimal=1") >= 0) {
-          var nextUrl = m[1].replace(/[&?]mobileminimal=1\b/i, "");
-          metas[i].parentNode && metas[i].parentNode.removeChild(metas[i]);
-          location.replace(nextUrl);
-          return true;
-        }
-      }
-      return false;
-    };
     var paint = function() {
-      if (fixSteamRefresh()) return;
       if (!document.documentElement) return;
       document.documentElement.style.background = "#101012";
       if (document.body && !document.getElementById("__sky_loading")) {
@@ -590,18 +635,11 @@ func callCDP(wvPtr unsafe.Pointer, method, paramsJSON string, cb func(hr uintptr
 	}
 }
 
-func useMobileUserAgent(_ string) bool {
-	// 全渠道保持原生桌面 WebView2 UA，确保华为与 Steam 登录页原生展示扫码二维码且不触发额外风控。
-	return false
-}
-
-// oauthWindowSize 按渠道返回初始窗口尺寸：Huawei / Steam / Facebook 需桌面宽窗以完整展示扫码二维码或桌面布局。
+// oauthWindowSize 按渠道返回初始窗口尺寸：Huawei / Facebook 需桌面宽窗以完整展示扫码二维码或桌面布局。
 func oauthWindowSize(channel string) (int, int) {
 	switch strings.ToLower(strings.TrimSpace(channel)) {
 	case "facebook", "huawei":
 		return 960, 720
-	case "steam":
-		return 940, 740
 	default:
 		return 430, 760
 	}
@@ -615,16 +653,6 @@ func isAntiBotCookie(name string) bool {
 	default:
 		return false
 	}
-}
-
-func enableMobileEmulation(wvPtr unsafe.Pointer) {
-	// 启用移动触控与移动端视口特性，使华为 OAuth 页面按手机端排版渲染。
-	callCDP(wvPtr, "Emulation.setTouchEmulationEnabled", `{"enabled":true,"maxTouchPoints":5}`, nil)
-	params, _ := json.Marshal(map[string]any{
-		"userAgent": mobileOAuthUserAgent,
-		"platform":  "Linux armv8l",
-	})
-	callCDP(wvPtr, "Emulation.setUserAgentOverride", string(params), nil)
 }
 
 type cdpCookie struct {
