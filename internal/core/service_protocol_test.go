@@ -5,7 +5,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -162,8 +161,17 @@ func TestStoreProtocolCookiesAndSessionSaved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadProtocolCookies 失败: %v", err)
 	}
-	if !reflect.DeepEqual(gotCookies, wantCookies) {
-		t.Fatalf("DPAPI 加解密 Cookie 不一致:\ngot:  %+v\nwant: %+v", gotCookies, wantCookies)
+	if len(gotCookies) != len(wantCookies) {
+		t.Fatalf("DPAPI 加解密 Cookie 数量不一致: got=%d want=%d", len(gotCookies), len(wantCookies))
+	}
+	for i := range wantCookies {
+		g, w := gotCookies[i], wantCookies[i]
+		if g.URL != w.URL || g.Name != w.Name || g.Value != w.Value ||
+			g.Domain != w.Domain || g.Path != w.Path ||
+			g.Secure != w.Secure || g.HttpOnly != w.HttpOnly ||
+			!g.Expires.Equal(w.Expires) {
+			t.Fatalf("DPAPI 加解密 Cookie[%d] 不一致:\ngot:  %+v\nwant: %+v", i, g, w)
+		}
 	}
 
 	// 无 WebView profile 目录时，仅凭 .proto.dat 即可让 ListAccounts 判定 SessionSaved == true
