@@ -17,22 +17,24 @@ const (
 	playBtnChangeRatio         = 0.05
 	playBtnChangeDiffThreshold = 25
 
-	// 预览区在整窗中的比例范围：留足余量，窗口尺寸/DPI 变化时仍可稳定覆盖播放按钮。
-	playBtnRegionX0Ratio = 52
+	// 预览区在整窗中的比例范围：覆盖国际服居中(50%)及国服偏右(52%~90%)的播放按钮位置。
+	playBtnRegionX0Ratio = 38
 	playBtnRegionX1Ratio = 90
 	playBtnRegionY0Ratio = 32
-	playBtnRegionY1Ratio = 75
+	playBtnRegionY1Ratio = 76
 
 	// 播放三角在自适应采样网格下的连通块尺寸与填充率约束。
-	playBtnBlobMinCells = 4
-	playBtnBlobMaxCells = 10
+	playBtnBlobMinCells = 3
+	playBtnBlobMaxCells = 16
 
-	// 暖白播放三角 RGB 阈值及 r-b 暖色调区间。
+	// 国际服纯白与暖白播放三角 RGB 阈值及 r-b 暖色调区间。
 	playBtnWhiteR   = 200
 	playBtnWhiteG   = 185
 	playBtnWhiteB   = 140
 	playBtnWarmLow  = 15
 	playBtnWarmHigh = 60
+	playBtnPureMin  = 205
+	playBtnPureDiff = 24
 
 	// 外扩四周必须是深色按钮底（60 分位亮度上限）。
 	playBtnSurroundP60Max = 110
@@ -162,7 +164,15 @@ func playBtnClickLocked(hwnd uintptr, pid uint32, bounceFocus bool, goneWindow t
 		return PlayButtonResult{Found: true, Clicked: true, Gone: true}
 	}
 
-	// 第 2 下：重新将光标移至按钮上保持悬停后再点。
+	// 第 2 下：先补发一次 Space（国际服标题页原生支持 SPACE 确认进入），再二次点击兜底。
+	SendSpaceKey(hwnd)
+	time.Sleep(playBtnFirstClickGap)
+	cur, ok = playBtnCapture(hwnd)
+	if ok && cur != nil && playBtnChanged(img, cur) {
+		Logf("自动进入：%s 发送 Space 后画面已切换，进入游戏", playBtnWindowLabel(hwnd))
+		return PlayButtonResult{Found: true, Clicked: true, Gone: true}
+	}
+
 	playBtnMoveCursor(hwnd, x, y)
 	time.Sleep(playBtnSecondClickGap)
 	hit2, yielded2 := playBtnGuardedClick(hwnd, pid, x, y)
@@ -336,8 +346,11 @@ func playBtnLocate(img *playBtnImage) (int, int, bool) {
 			i := (py*img.w + px) * 4
 			b, g, r := int(img.pix[i]), int(img.pix[i+1]), int(img.pix[i+2])
 			warm := r - b
-			if r > playBtnWhiteR && g > playBtnWhiteG && b > playBtnWhiteB &&
-				warm > playBtnWarmLow && warm < playBtnWarmHigh {
+			isWarmWhite := r > playBtnWhiteR && g > playBtnWhiteG && b > playBtnWhiteB &&
+				warm > playBtnWarmLow && warm < playBtnWarmHigh
+			isPureWhite := r > playBtnPureMin && g > playBtnPureMin && b > playBtnPureMin &&
+				warm >= -playBtnPureDiff && warm <= playBtnPureDiff
+			if isWarmWhite || isPureWhite {
 				mask[sy*sw+sx] = true
 				total++
 			}

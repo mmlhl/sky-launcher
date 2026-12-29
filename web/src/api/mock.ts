@@ -5,6 +5,7 @@ import type {
   AddAccountResult,
   AppConfig,
   ArrangeResult,
+  AuthChannelCapability,
   BackupSummary,
   ChannelBinding,
   DuplicateRef,
@@ -12,6 +13,8 @@ import type {
   LaunchOptions,
   LaunchResult,
   LayoutPlanResult,
+  ProtocolAuthStartRequest,
+  ProtocolAuthState,
   ProvenanceView,
   ReleaseAnnouncement,
   ReleaseCheckResult,
@@ -29,6 +32,7 @@ const mockConfig: AppConfig = {
   game_dir: "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Sky Children of the Light",
   mirror_root: "C:\\SkyMirrors",
   steam_mode: "auto",
+  steam_game_lang: "",
   pin_pcores: true,
   auto_enter: true,
   default_quality_mode: "",
@@ -75,6 +79,8 @@ let mockReleaseDownloadState: ReleaseDownloadState = {
   speed_bps: 0
 };
 
+let mockWindowZoomed = false;
+
 let mockAccounts: Account[] = [
   {
     id: "acc-huawei-1",
@@ -96,7 +102,8 @@ let mockAccounts: Account[] = [
         authorized: true,
         session_saved: true,
         token_valid: true,
-        token_valid_until: "03:35:10"
+        token_valid_until: "03:35:10",
+        auth_route: "protocol"
       },
       {
         channel: "Google",
@@ -106,7 +113,8 @@ let mockAccounts: Account[] = [
         authorized: true,
         session_saved: true,
         token_valid: true,
-        token_valid_until: "03:20:00"
+        token_valid_until: "03:20:00",
+        auth_route: "web"
       }
     ]
   },
@@ -255,6 +263,118 @@ function withComputedDuplicates(list: Account[]): Account[] {
 
 function nowTimestamp(): string {
   return new Date().toISOString().slice(0, 19).replace("T", " ");
+}
+
+const mockAuthCapabilities: AuthChannelCapability[] = [
+  {
+    channel: "Huawei",
+    default_route: "protocol",
+    routes: [
+      { route: "protocol", protocol_kind: "qr", recommended: true, available: true },
+      { route: "web", available: true }
+    ]
+  },
+  ...["Steam", "Google", "Apple", "Facebook", "Nintendo", "Sony", "Twitch"].map(
+    (channel): AuthChannelCapability => ({
+      channel,
+      default_route: "web",
+      routes: [{ route: "web", recommended: true, available: true }]
+    })
+  )
+];
+
+interface MockProtocolSession {
+  state: ProtocolAuthState;
+  polls: number;
+}
+
+const mockProtocolSessions = new Map<string, MockProtocolSession>();
+
+function buildMockQrDataUrl(label: string): string {
+  const svg = [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" shape-rendering="crispEdges">`,
+    `<rect width="180" height="180" fill="#ffffff"/>`,
+    `<g fill="#111114">`,
+    `<path d="M16 16h44v44H16zM24 24v28h28V24zM32 32h12v12H32z"/>`,
+    `<path d="M120 16h44v44h-44zM128 24v28h28V24zM136 32h12v12h-12z"/>`,
+    `<path d="M16 120h44v44H16zM24 128v28h28v-28zM32 136h12v12H32z"/>`,
+    `<path d="M72 20h10v10H72zM90 20h10v10H90zM72 38h20v10H72zM100 38h10v20h-10z"/>`,
+    `<path d="M20 72h18v10H20zM48 72h12v20H48zM72 68h28v12H72zM110 72h18v10h-18zM140 72h22v10h-22z"/>`,
+    `<path d="M20 92h10v18H20zM40 98h20v12H40zM74 90h16v18H74zM100 94h22v10h-22zM134 90h12v22h-12zM154 94h10v16h-10z"/>`,
+    `<path d="M72 120h12v14H72zM94 120h20v10H94zM122 122h18v14h-18zM148 120h14v22h-14z"/>`,
+    `<path d="M74 144h22v18H74zM106 140h16v22h-16zM132 148h30v14h-30z"/>`,
+    `</g>`,
+    `<text x="90" y="174" text-anchor="middle" font-size="8" fill="#777">${label}</text>`,
+    `</svg>`
+  ].join("");
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+function finalizeMockProtocolAuth(s: ProtocolAuthState): { account?: Account; duplicate_of?: DuplicateRef } {
+  const now = nowTimestamp();
+  if (s.intent === "add") {
+    const alias = `${s.channel} QR Player`;
+    const created: Account = {
+      id: "acc-" + Math.random().toString(36).slice(2, 8),
+      label: alias,
+      channel: s.channel,
+      tgc_uuid: "tgc-uuid-" + Math.random().toString(36).slice(2, 8),
+      created_at: now,
+      last_login_at: now,
+      session_saved: true,
+      token_valid: true,
+      token_valid_until: "03:55:00",
+      bindings: [
+        {
+          channel: s.channel,
+          player_id: `${s.channel.toLowerCase()}-${Math.random().toString(36).slice(2, 7)}`,
+          alias,
+          last_login_at: now,
+          authorized: true,
+          session_saved: true,
+          token_valid: true,
+          token_valid_until: "03:55:00",
+          auth_route: "protocol"
+        }
+      ]
+    };
+    mockAccounts.push(created);
+    const hydrated = withComputedDuplicates(mockAccounts).find((a) => a.id === created.id) || created;
+    return { account: hydrated };
+  }
+
+  const acc = s.account_id ? mockAccounts.find((a) => a.id === s.account_id) : undefined;
+  if (!acc) return {};
+
+  const existing = acc.bindings.find((b) => b.channel === s.channel);
+  if (existing) {
+    existing.authorized = true;
+    existing.session_saved = true;
+    existing.token_valid = true;
+    existing.token_valid_until = "03:55:00";
+    existing.last_error = "";
+    existing.last_login_at = now;
+    existing.auth_route = "protocol";
+  } else {
+    acc.bindings.push({
+      channel: s.channel,
+      player_id: `${s.channel.toLowerCase()}-${Math.random().toString(36).slice(2, 7)}`,
+      alias: `${s.channel} QR Player`,
+      last_login_at: now,
+      authorized: true,
+      session_saved: true,
+      token_valid: true,
+      token_valid_until: "03:55:00",
+      auth_route: "protocol"
+    });
+  }
+  acc.session_saved = true;
+  acc.token_valid = true;
+  acc.token_valid_until = "03:55:00";
+  acc.last_error = "";
+  acc.last_login_at = now;
+  const hydrated = withComputedDuplicates(mockAccounts).find((a) => a.id === acc.id) || acc;
+  return { account: hydrated };
 }
 
 const ENGINE_MIN_W = 1024;
@@ -1133,8 +1253,91 @@ export async function handleMockRequest(method: string, path: string, body?: unk
     };
     return undefined;
   }
+  if (cleanPath === "/api/auth/capabilities" && method === "GET") {
+    return { channels: mockAuthCapabilities };
+  }
+  if (cleanPath === "/api/auth/protocol/start" && method === "POST") {
+    const req = (body || {}) as ProtocolAuthStartRequest;
+    const sessionId = "qr-" + Math.random().toString(36).slice(2, 10);
+    const state: ProtocolAuthState = {
+      session_id: sessionId,
+      channel: req.channel || "Huawei",
+      kind: "qr",
+      intent: req.intent || "add",
+      account_id: req.account_id,
+      status: "waiting",
+      step: 1,
+      qr_data_url: buildMockQrDataUrl(req.channel || "Huawei"),
+      qr_content: `https://mock.sky-launcher.local/qr/${sessionId}`,
+      expires_at: Math.floor(Date.now() / 1000) + 180
+    };
+    mockProtocolSessions.set(sessionId, { state, polls: 0 });
+    return { ...state };
+  }
+  if (cleanPath === "/api/auth/protocol/poll" && method === "GET") {
+    const query = path.includes("?") ? path.slice(path.indexOf("?") + 1) : "";
+    const sessionId = new URLSearchParams(query).get("session_id") || "";
+    const entry = mockProtocolSessions.get(sessionId);
+    if (!entry) {
+      return {
+        session_id: sessionId,
+        channel: "Huawei",
+        kind: "qr",
+        intent: "add",
+        status: "expired",
+        step: 1,
+        error_msg: "Mock session not found or expired"
+      } as ProtocolAuthState;
+    }
+    if (entry.state.status === "waiting" || entry.state.status === "scanned" || entry.state.status === "exchanging") {
+      entry.polls += 1;
+      if (entry.polls >= 6) {
+        const res = finalizeMockProtocolAuth(entry.state);
+        entry.state = {
+          ...entry.state,
+          status: "confirmed",
+          step: 3,
+          account: res.account,
+          duplicate_of: res.duplicate_of
+        };
+      } else if (entry.polls >= 5) {
+        entry.state = { ...entry.state, status: "exchanging", step: 2 };
+      } else if (entry.polls >= 3) {
+        entry.state = { ...entry.state, status: "scanned", step: 2 };
+      }
+    }
+    return { ...entry.state };
+  }
+  if (cleanPath === "/api/auth/protocol/cancel" && method === "POST") {
+    const { session_id } = (body || {}) as { session_id?: string };
+    if (session_id) {
+      const entry = mockProtocolSessions.get(session_id);
+      if (entry && entry.state.status !== "confirmed") {
+        entry.state = { ...entry.state, status: "canceled" };
+      }
+    }
+    return undefined;
+  }
   if (cleanPath === "/api/tools/open-url" && method === "POST") {
     return undefined;
+  }
+  if (cleanPath === "/api/window/drag" && method === "POST") {
+    return undefined;
+  }
+  if (cleanPath === "/api/window/resize" && method === "POST") {
+    return undefined;
+  }
+  if (cleanPath === "/api/window/control" && method === "POST") {
+    const { action } = (body || {}) as { action?: "min" | "max" | "close" };
+    if (action === "max") {
+      mockWindowZoomed = !mockWindowZoomed;
+    } else if (action === "min") {
+      mockWindowZoomed = false;
+    }
+    return { zoomed: mockWindowZoomed };
+  }
+  if (cleanPath === "/api/window/state" && method === "GET") {
+    return { zoomed: mockWindowZoomed };
   }
   return undefined;
 }

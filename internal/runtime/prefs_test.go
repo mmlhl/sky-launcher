@@ -171,7 +171,7 @@ func TestApplyGameSettings(t *testing.T) {
 		t.Fatalf("quality_mode 应复用为 LowPower, got=%q", s)
 	}
 
-	// 空字符串 displayMode 不应写入缺失的 fullscreen 键
+	// 空字符串 displayMode 不应写入缺失的 fullscreen 键，同时 "High" 自动规范化为 "HighQuality"
 	empty := buildEmptyPrefBlob(t)
 	partial, err := ApplyGameSettings(empty, "", "High", 90)
 	if err != nil {
@@ -183,8 +183,8 @@ func TestApplyGameSettings(t *testing.T) {
 	if v, err := ReadValue(partial, KeyQualityFps); err != nil || v != 90 {
 		t.Fatalf("缺失 fps 键应被插入为 90: v=%d err=%v", v, err)
 	}
-	if s, err := ReadString(partial, KeyQualityMode); err != nil || s != "High" {
-		t.Fatalf("缺失 quality_mode 键应被插入为 High: s=%q err=%v", s, err)
+	if s, err := ReadString(partial, KeyQualityMode); err != nil || s != "HighQuality" {
+		t.Fatalf("缺失 quality_mode 键应规范化并插入为 HighQuality: s=%q err=%v", s, err)
 	}
 
 	// 零条目补全所有键
@@ -270,5 +270,81 @@ func TestPrepareMirrorPrefs(t *testing.T) {
 	}
 	if v, _ := ReadValue(updated, KeyFullscreen); v != 1 {
 		t.Fatalf("再次预写后 fullscreen 应改为 1, got=%d", v)
+	}
+}
+
+func TestNormalizeQualityMode(t *testing.T) {
+	cases := map[string]string{
+		"":             "",
+		"LowPower":     "LowPower",
+		"low":          "LowPower",
+		"Performance":  "LowPower",
+		"Default":      "Default",
+		"Balanced":     "Default",
+		"High":         "HighQuality",
+		"HighQuality":  "HighQuality",
+		"Presentation": "Presentation",
+		"ultra":        "Presentation",
+	}
+	for in, want := range cases {
+		if got := NormalizeQualityMode(in); got != want {
+			t.Fatalf("NormalizeQualityMode(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestPrepareSystemPrefsAndMergeBatch(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "ThatGameCompany", "com.tgc.sky.win", "preferences.sav")
+
+	// 1. 系统文件尚不存在时应基于空 PREF v2 模板创建并写入
+	PrepareSystemPrefs(root, "window", "High", 60)
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("首次预写系统设置应创建文件: %v", err)
+	}
+	if v, _ := ReadValue(raw, KeyFullscreen); v != 0 {
+		t.Fatalf("fullscreen 应为 0, got=%d", v)
+	}
+	if s, _ := ReadString(raw, KeyQualityMode); s != "HighQuality" {
+		t.Fatalf("quality_mode 应为 HighQuality, got=%q", s)
+	}
+	if v, _ := ReadValue(raw, KeyQualityFps); v != 60 {
+		t.Fatalf("quality_fps 应为 60, got=%d", v)
+	}
+
+	// 2. 已有文件时应保留原有其他键值并覆盖目标字段
+	withExtra, err := EnsureString(raw, "user_id_preference", "test-uuid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, withExtra, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	PrepareSystemPrefs(root, "", "LowPower", 30)
+	raw2, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uid, _ := ReadString(raw2, "user_id_preference"); uid != "test-uuid" {
+		t.Fatalf("原有键 user_id_preference 被破坏: %q", uid)
+	}
+	if v, _ := ReadValue(raw2, KeyFullscreen); v != 0 {
+		t.Fatalf("未传 displayMode 时应保留 fullscreen=0, got=%d", v)
+	}
+	if s, _ := ReadString(raw2, KeyQualityMode); s != "LowPower" {
+		t.Fatalf("quality_mode 应更新为 LowPower, got=%q", s)
+	}
+	if v, _ := ReadValue(raw2, KeyQualityFps); v != 30 {
+		t.Fatalf("quality_fps 应更新为 30, got=%d", v)
+	}
+
+	// 3. 批量合并冲突检测
+	d, q, fps, conflict := mergeBatchPrefs([]LaunchSpec{
+		{DisplayMode: "window", QualityMode: "High", QualityFps: 60},
+		{DisplayMode: "window", QualityMode: "LowPower", QualityFps: 30},
+	})
+	if d != "window" || q != "HighQuality" || fps != 60 || !conflict {
+		t.Fatalf("mergeBatchPrefs 结果异常: d=%q q=%q fps=%d conflict=%v", d, q, fps, conflict)
 	}
 }

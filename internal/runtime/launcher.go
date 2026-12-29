@@ -29,6 +29,8 @@ type LaunchSpec struct {
 	ProxyURL    string
 	Env         map[string]string
 	MaskTitle   bool
+	Locale      string
+	SteamLang   string
 }
 
 // Instance 表示一个已拉起的游戏进程运行摘要。

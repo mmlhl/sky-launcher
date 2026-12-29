@@ -324,8 +324,8 @@ export function solvePreset(
     };
   }
 
-  const primarySet = new Set(primaryKeys);
-  const main = keys.find((k) => primarySet.has(k)) ?? keys[0];
+  const keySet = new Set(keys);
+  const main = primaryKeys.find((k) => keySet.has(k)) ?? keys[0];
 
   let centerList: string[] = [];
   let topList: string[] = [];
@@ -338,7 +338,9 @@ export function solvePreset(
     centerList = [...keys];
     cols = pickGridCols(n, w, h, c, target);
   } else if (preset === "dual") {
-    const second = keys.find((k) => k !== main);
+    const second =
+      primaryKeys.find((k) => k !== main && keySet.has(k)) ??
+      keys.find((k) => k !== main);
     centerList = second !== undefined ? [main, second] : [main];
     const aux = keys.filter((k) => k !== main && k !== second);
     const dualN = Math.max(1, n - 1);

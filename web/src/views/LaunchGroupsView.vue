@@ -1,7 +1,25 @@
 <!-- @summary 减负版多开启动组与多容器编排视图（左列分组列表 + 右侧容器/自由窗编辑器与多屏画布） -->
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { ChevronDown, ChevronUp, Crosshair, ExternalLink, Layers, Monitor, Play, Plus, Save, Star, Trash2, X } from "lucide-vue-next";
+import {
+  AppWindow,
+  ChevronDown,
+  ChevronUp,
+  Crosshair,
+  ExternalLink,
+  Layers,
+  LayoutGrid,
+  LayoutPanelTop,
+  Maximize2,
+  Monitor,
+  PanelLeft,
+  Play,
+  Plus,
+  Save,
+  Star,
+  Trash2,
+  X
+} from "lucide-vue-next";
 import { NPopconfirm } from "naive-ui";
 import {
   apiDelete,
@@ -21,6 +39,7 @@ import {
 import { useI18n } from "../i18n";
 import { useToast } from "../composables/useToast";
 import { useMask } from "../composables/useMask";
+import ChannelIcon from "../components/ChannelIcon.vue";
 import LayoutMiniThumb from "../components/LayoutMiniThumb.vue";
 import MultiMonitorCanvas from "../components/MultiMonitorCanvas.vue";
 
@@ -104,6 +123,22 @@ function selectGroup(g: LaunchGroup) {
   dirty.value = false;
 }
 
+function confirmDiscardIfDirty(): boolean {
+  if (!dirty.value) return true;
+  return window.confirm(t("groups.unsavedSwitchConfirm"));
+}
+
+function onSelectGroup(g: LaunchGroup) {
+  if (draft.value?.id === g.id) return;
+  if (!confirmDiscardIfDirty()) return;
+  selectGroup(g);
+}
+
+function onNewGroup() {
+  if (!confirmDiscardIfDirty()) return;
+  createNewGroup();
+}
+
 async function loadInitial() {
   try {
     const [grpList, monList] = await Promise.all([
@@ -143,7 +178,7 @@ function createNewGroup() {
     layout_mode: "tile",
     small_window: Boolean(props.config?.small_window),
     stop_first: false,
-    auto_wall: true,
+    auto_wall: false,
     auto_enter: Boolean(props.config?.auto_enter ?? true),
     screen_w: wa.w,
     screen_h: wa.h,
@@ -199,6 +234,12 @@ function moveSlot(idx: number, delta: number) {
   if (next < 0 || next >= draft.value.slots.length) return;
   const list = draft.value.slots;
   [list[idx], list[next]] = [list[next], list[idx]];
+  const order = new Map(list.map((s, i) => [s.account_id, i]));
+  for (const dock of draft.value.docks || []) {
+    dock.account_ids = [...dock.account_ids].sort(
+      (a, b) => (order.get(a) ?? Number.MAX_SAFE_INTEGER) - (order.get(b) ?? Number.MAX_SAFE_INTEGER)
+    );
+  }
   dirty.value = true;
 }
 
@@ -213,8 +254,15 @@ function isPrimarySlot(id: string): boolean {
 function togglePrimarySlot(id: string) {
   if (!draft.value) return;
   if (draft.value.mode === "dock" && activeDock.value) {
-    const keys = activeDock.value.primary_keys || [];
-    activeDock.value.primary_keys = keys.includes(id) ? keys.filter((k) => k !== id) : [id, ...keys];
+    if (activeDock.value.preset === "grid") return;
+    if (activeDock.value.preset === "dual") {
+      const keys = activeDock.value.primary_keys || [];
+      activeDock.value.primary_keys = keys.includes(id)
+        ? keys.filter((k) => k !== id)
+        : [id, ...keys].slice(0, 2);
+    } else {
+      activeDock.value.primary_keys = [id];
+    }
   } else {
     const idx = draft.value.slots.findIndex((s) => s.account_id === id);
     if (idx > 0) {
@@ -225,12 +273,43 @@ function togglePrimarySlot(id: string) {
   dirty.value = true;
 }
 
+function setDockPreset(p: "grid" | "auto" | "top" | "right" | "dual") {
+  if (!activeDock.value) return;
+  activeDock.value.preset = p;
+  const keys = activeDock.value.primary_keys || [];
+  if (p === "grid") {
+    activeDock.value.primary_keys = [];
+  } else if (p === "dual") {
+    activeDock.value.primary_keys = keys.slice(0, 2);
+  } else {
+    activeDock.value.primary_keys =
+      keys.length > 0
+        ? [keys[0]]
+        : activeDock.value.account_ids.length > 0
+          ? [activeDock.value.account_ids[0]]
+          : [];
+  }
+  dirty.value = true;
+}
+
 function addDockContainer() {
   if (!draft.value) return;
   if (!draft.value.docks) draft.value.docks = [];
+  const idx = draft.value.docks.length;
   const used = new Set(draft.value.docks.flatMap((d) => d.account_ids));
   const unassigned = enabledSlots.value.map((s) => s.account_id).filter((id) => !used.has(id));
-  draft.value.docks.push(makeDefaultDock(draft.value.docks.length, unassigned));
+  const dock = makeDefaultDock(idx, unassigned);
+  const wa = monitorWorkAreaFor("primary");
+  const w = Math.max(480, Math.min(1100, wa.w - 120));
+  const h = Math.max(320, Math.min(680, wa.h - 100));
+  const x = Math.max(wa.x, Math.min(wa.x + Math.max(0, wa.w - w), wa.x + idx * 56));
+  const y = Math.max(wa.y, Math.min(wa.y + Math.max(0, wa.h - h), wa.y + idx * 56));
+  dock.monitor = "custom";
+  dock.x = x;
+  dock.y = y;
+  dock.w = w;
+  dock.h = h;
+  draft.value.docks.push(dock);
   activeDockIdx.value = draft.value.docks.length - 1;
   dirty.value = true;
 }
@@ -446,8 +525,8 @@ onMounted(() => void loadInitial());
   <div class="lg-shell">
     <aside class="lg-list">
       <div class="lg-list-head">
-        <span>{{ t("groups.title") }}</span>
-        <button type="button" class="ctrl-btn accent" @click="createNewGroup">
+        <span class="lg-list-title"><Layers :size="14" style="color: var(--faint)" /><span>{{ t("groups.title") }}</span></span>
+        <button type="button" class="ctrl-btn accent" @click="onNewGroup">
           <Plus :size="13" /><span>{{ t("groups.newGroup") }}</span>
         </button>
       </div>
@@ -458,7 +537,7 @@ onMounted(() => void loadInitial());
           :key="g.id"
           class="lg-card"
           :class="{ on: draft?.id === g.id }"
-          @click="selectGroup(g)"
+          @click="onSelectGroup(g)"
         >
           <div class="lg-card-main">
             <b class="ellipsis">{{ g.name }}</b>
@@ -495,7 +574,7 @@ onMounted(() => void loadInitial());
       <div v-if="!draft" class="lg-empty-editor">
         <Layers :size="28" style="color: var(--faint)" />
         <p>{{ t("groups.emptySelect") }}</p>
-        <button type="button" class="btn primary" @click="createNewGroup">
+        <button type="button" class="btn primary" @click="onNewGroup">
           <Plus />{{ t("groups.newGroup") }}
         </button>
       </div>
@@ -509,7 +588,9 @@ onMounted(() => void loadInitial());
             @input="dirty = true"
           />
           <button type="button" class="ctrl-btn" :class="{ accent: dirty }" :disabled="saving || busy" @click="saveCurrentGroup">
+            <span v-if="dirty" class="dirty-dot" />
             <Save :size="14" /><span>{{ t("actions.save") }}</span>
+            <span v-if="dirty" class="dirty-badge">{{ t("groups.unsavedBadge") }}</span>
           </button>
           <n-popconfirm :positive-text="t('actions.confirm')" :negative-text="t('actions.cancel')" @positive-click="deleteCurrentGroup">
             <template #trigger>
@@ -528,9 +609,15 @@ onMounted(() => void loadInitial());
           <div class="srow srow-wrap">
             <div class="srow-meta"><div class="srow-title">{{ t("groups.modeLabel") }}</div></div>
             <div class="segs">
-              <button type="button" :class="{ on: draft.mode === 'dock' }" @click="setGroupMode('dock')">{{ t("groups.modeDock") }}</button>
-              <button type="button" :class="{ on: draft.mode === 'free' }" @click="setGroupMode('free')">{{ t("groups.modeFree") }}</button>
-              <button type="button" :class="{ on: draft.mode === 'fullscreen' }" @click="setGroupMode('fullscreen')">{{ t("groups.modeFullscreen") }}</button>
+              <button type="button" :class="{ on: draft.mode === 'dock' }" @click="setGroupMode('dock')">
+                <LayoutPanelTop :size="13" /><span>{{ t("groups.modeDock") }}</span>
+              </button>
+              <button type="button" :class="{ on: draft.mode === 'free' }" @click="setGroupMode('free')">
+                <AppWindow :size="13" /><span>{{ t("groups.modeFree") }}</span>
+              </button>
+              <button type="button" :class="{ on: draft.mode === 'fullscreen' }" @click="setGroupMode('fullscreen')">
+                <Maximize2 :size="13" /><span>{{ t("groups.modeFullscreen") }}</span>
+              </button>
             </div>
           </div>
           <div class="lg-switches">
@@ -547,6 +634,7 @@ onMounted(() => void loadInitial());
               <span>{{ t("groups.autoEnter") }}</span>
             </label>
           </div>
+          <div v-if="draft.mode === 'dock'" class="lg-switch-hint">{{ t("groups.autoWallDockHint") }}</div>
         </div>
 
         <div class="card">
@@ -566,6 +654,7 @@ onMounted(() => void loadInitial());
               :class="{ on: isAccountSelected(acc.id) }"
               @click="toggleSlotAccount(acc.id)"
             >
+              <ChannelIcon :channel="acc.channel" :size="12" />
               <span>{{ acc.label }}</span>
               <small>{{ acc.channel }}</small>
             </button>
@@ -578,6 +667,7 @@ onMounted(() => void loadInitial());
               <span v-if="slot.has_rect" class="mono lg-rect-tag">{{ slot.w }}×{{ slot.h }}</span>
               <div class="lg-slot-btns">
                 <button
+                  v-if="!(draft.mode === 'dock' && activeDock?.preset === 'grid')"
                   type="button"
                   class="ico sm"
                   :class="{ 'star-on': isPrimarySlot(slot.account_id) }"
@@ -632,14 +722,17 @@ onMounted(() => void loadInitial());
               </div>
             </div>
             <div class="srow srow-wrap">
-              <div class="srow-meta"><div class="srow-title">{{ t("groups.presetLabel") }}</div></div>
+              <div class="srow-meta">
+                <div class="srow-title">{{ t("groups.presetLabel") }}</div>
+                <div class="srow-desc">{{ t("groups.presetCustomHint") }}</div>
+              </div>
               <div class="segs">
                 <button
-                  v-for="p in (['grid', 'auto', 'top', 'right', 'dual', 'custom'] as const)"
+                  v-for="p in (['grid', 'auto', 'top', 'right', 'dual'] as const)"
                   :key="p"
                   type="button"
                   :class="{ on: activeDock.preset === p }"
-                  @click="activeDock.preset = p; dirty = true"
+                  @click="setDockPreset(p)"
                 >
                   {{ t(`groups.preset${p.charAt(0).toUpperCase() + p.slice(1)}`) }}
                 </button>
@@ -682,9 +775,15 @@ onMounted(() => void loadInitial());
             <div class="srow srow-wrap">
               <div class="srow-meta"><div class="srow-title">{{ t("groups.freeLayoutTitle") }}</div></div>
               <div class="segs">
-                <button type="button" :class="{ on: draft.layout_mode === 'tile' }" @click="draft.layout_mode = 'tile'; dirty = true">{{ t("layoutModes.tile") }}</button>
-                <button type="button" :class="{ on: draft.layout_mode === 'focus' }" @click="draft.layout_mode = 'focus'; dirty = true">{{ t("layoutModes.focus") }}</button>
-                <button type="button" :class="{ on: draft.layout_mode === 'cascade' }" @click="draft.layout_mode = 'cascade'; dirty = true">{{ t("layoutModes.cascade") }}</button>
+                <button type="button" :class="{ on: draft.layout_mode === 'tile' }" @click="draft.layout_mode = 'tile'; dirty = true">
+                  <LayoutGrid :size="13" /><span>{{ t("layoutModes.tile") }}</span>
+                </button>
+                <button type="button" :class="{ on: draft.layout_mode === 'focus' }" @click="draft.layout_mode = 'focus'; dirty = true">
+                  <PanelLeft :size="13" /><span>{{ t("layoutModes.focus") }}</span>
+                </button>
+                <button type="button" :class="{ on: draft.layout_mode === 'cascade' }" @click="draft.layout_mode = 'cascade'; dirty = true">
+                  <Layers :size="13" /><span>{{ t("layoutModes.cascade") }}</span>
+                </button>
               </div>
             </div>
             <div class="srow">
@@ -730,7 +829,9 @@ onMounted(() => void loadInitial());
   padding: 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--s1);
 }
 .lg-list-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--dim); }
+.lg-list-title { display: inline-flex; align-items: center; gap: 6px; }
 .lg-list-head .ctrl-btn { height: 26px; padding: 0 8px; font-size: 11.5px; }
+.segs button { display: inline-flex; align-items: center; gap: 5px; }
 .lg-empty-list { padding: 24px 8px; text-align: center; font-size: 12px; color: var(--faint); }
 .lg-cards { display: flex; flex-direction: column; gap: 6px; }
 .lg-card {
@@ -755,6 +856,23 @@ onMounted(() => void loadInitial());
 .lg-name-inp { flex: 1; min-width: 180px; font-size: 14px; font-weight: 600; }
 .lg-switches { display: flex; flex-wrap: wrap; gap: 18px; padding: 11px 16px; border-top: 1px solid var(--line); }
 .lg-sw { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--dim); cursor: pointer; }
+.lg-switch-hint { padding: 0 16px 11px; margin-top: -4px; font-size: 11.5px; color: var(--faint); }
+.dirty-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.7);
+  flex: none;
+}
+.dirty-badge {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  font-size: 10.5px;
+  line-height: 16px;
+}
 
 .lg-chips-wrap { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 12px; }
 .lg-chips-inline { display: flex; flex-wrap: wrap; gap: 6px; }

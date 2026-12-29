@@ -9,6 +9,10 @@ export interface ApiResponse<T> {
   error?: string;
 }
 
+export interface WindowState {
+  zoomed: boolean;
+}
+
 export interface TunnelStatus {
   provider: string;
   ready: boolean;
@@ -19,6 +23,7 @@ export interface AppConfig {
   game_dir: string;
   mirror_root: string;
   steam_mode: "auto" | "native" | "stub";
+  steam_game_lang?: string;
   pin_pcores: boolean;
   auto_enter: boolean;
   default_quality_mode: string;
@@ -41,6 +46,7 @@ export interface AppConfig {
   game_valid: boolean;
   steam_running: boolean;
   steam_logged_in: boolean;
+  steam_active_id?: string;
   data_dir: string;
   same_drive_ok: boolean;
   agreement_accepted?: boolean;
@@ -148,6 +154,44 @@ export interface ReleaseDownloadState {
   error?: string;
 }
 
+export type AuthRouteKind = "protocol" | "web";
+
+export interface AuthRouteDescriptor {
+  route: AuthRouteKind;
+  protocol_kind?: string;
+  recommended?: boolean;
+  available: boolean;
+}
+
+export interface AuthChannelCapability {
+  channel: string;
+  default_route: AuthRouteKind;
+  routes: AuthRouteDescriptor[];
+}
+
+export interface ProtocolAuthStartRequest {
+  channel: string;
+  intent: "add" | "bind" | "login";
+  account_id?: string;
+}
+
+export interface ProtocolAuthState {
+  session_id: string;
+  channel: string;
+  kind: string;
+  intent: "add" | "bind" | "login";
+  account_id?: string;
+  status: "waiting" | "scanned" | "exchanging" | "confirmed" | "expired" | "failed" | "canceled";
+  step: number;
+  qr_data_url?: string;
+  qr_content?: string;
+  expires_at?: number;
+  error_code?: string;
+  error_msg?: string;
+  account?: Account;
+  duplicate_of?: { id: string; label: string };
+}
+
 export interface ChannelBinding {
   channel: string;
   player_id: string;
@@ -158,6 +202,7 @@ export interface ChannelBinding {
   session_saved: boolean;
   token_valid: boolean;
   token_valid_until?: string;
+  auth_route?: AuthRouteKind;
 }
 
 export interface DuplicateRef {
@@ -181,6 +226,7 @@ export interface Account {
   session_saved: boolean;
   token_valid: boolean;
   token_valid_until?: string;
+  matches_current_steam?: boolean;
   bindings: ChannelBinding[];
   duplicates?: DuplicateRef[];
 }
@@ -220,9 +266,18 @@ export interface LaunchFailure {
   error: string;
 }
 
+export interface LaunchSkipped {
+  id: string;
+  label: string;
+  reason: string;
+  kept_id?: string;
+  kept_label?: string;
+}
+
 export interface LaunchResult {
   instances?: RunningInstance[];
   failed?: LaunchFailure[];
+  skipped?: LaunchSkipped[];
   need_confirm?: boolean;
   ready_ids?: string[];
 }
@@ -565,4 +620,36 @@ export function applyReleaseUpdate(forceUnverified = false): Promise<void> {
 
 export function openExternalUrl(url: string): Promise<void> {
   return apiPost<void>("/api/tools/open-url", { url });
+}
+
+export function getAuthCapabilities(): Promise<{ channels: AuthChannelCapability[] }> {
+  return apiGet<{ channels: AuthChannelCapability[] }>("/api/auth/capabilities");
+}
+
+export function startProtocolAuth(req: ProtocolAuthStartRequest): Promise<ProtocolAuthState> {
+  return apiPost<ProtocolAuthState>("/api/auth/protocol/start", req);
+}
+
+export function pollProtocolAuth(sessionId: string): Promise<ProtocolAuthState> {
+  return apiGet<ProtocolAuthState>(`/api/auth/protocol/poll?session_id=${encodeURIComponent(sessionId)}`);
+}
+
+export function cancelProtocolAuth(sessionId: string): Promise<void> {
+  return apiPost<void>("/api/auth/protocol/cancel", { session_id: sessionId });
+}
+
+export function windowDrag(): Promise<void> {
+  return apiPost<void>("/api/window/drag", {});
+}
+
+export function windowResize(edge: string): Promise<void> {
+  return apiPost<void>("/api/window/resize", { edge });
+}
+
+export function windowControl(action: "min" | "max" | "close"): Promise<WindowState> {
+  return apiPost<WindowState>("/api/window/control", { action });
+}
+
+export function windowState(): Promise<WindowState> {
+  return apiGet<WindowState>("/api/window/state");
 }

@@ -78,12 +78,21 @@ func (m *Manager) LaunchBatch(ctx context.Context, specs []LaunchSpec) ([]*Insta
 	preps := make([]prepared, 0, len(specs))
 	rvaCache := make(map[string][2]uint32)
 
+	loggedLang := false
 	for _, sp := range specs {
 		chEnum, ok := ChannelEnum(sp.Channel)
 		if !ok {
 			return nil, fmt.Errorf("不支持的渠道: %s", sp.Channel)
 		}
-		logPath, err := PrepareMirror(sp.GameDir, sp.MirrorDir, m.stubCacheDir, sp.SteamFree)
+		steamLang := ""
+		if sp.SteamFree {
+			steamLang = ResolveSteamLanguage(sp.GameDir, sp.SteamLang, sp.Locale)
+			if !loggedLang {
+				win.Logf("[runtime] 免 Steam 补丁语言: %s", steamLang)
+				loggedLang = true
+			}
+		}
+		logPath, err := PrepareMirror(sp.GameDir, sp.MirrorDir, m.stubCacheDir, sp.SteamFree, steamLang)
 		if err != nil {
 			return nil, err
 		}
@@ -103,6 +112,15 @@ func (m *Manager) LaunchBatch(ctx context.Context, specs []LaunchSpec) ([]*Insta
 		} else {
 			preps = append(preps, prepared{spec: sp, chEnum: chEnum, logPath: logPath})
 		}
+	}
+
+	// Sky.exe 固定通过 SHGetFolderPathA(CSIDL_APPDATA) 读取系统真实 preferences.sav，
+	// 必须在并发拉起进程前统一写入该文件，否则画质/帧率/显示模式不会生效。
+	if dMode, qMode, qFps, conflict := mergeBatchPrefs(specs); dMode != "" || qMode != "" || qFps > 0 {
+		if conflict {
+			win.Logf("[prefs] 多开批次内存在不同画面配置，Sky.exe 共享系统 preferences.sav，本次应用首槽非空值 display=%q quality=%q fps=%d", dMode, qMode, qFps)
+		}
+		PrepareSystemPrefs(win.RoamingAppDataDir(), dMode, qMode, qFps)
 	}
 
 	type launched struct {

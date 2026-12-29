@@ -1,4 +1,4 @@
-// @summary TGC PREF v2 二进制设置文件解析、补丁修改与镜像预写
+// @summary TGC PREF v2 二进制设置文件解析、画质档位规范化、补丁修改与系统/镜像预写
 package runtime
 
 import (
@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"sky-launcher/internal/platform/win"
 )
@@ -15,8 +16,8 @@ import (
 // 游戏设置关键字段与 PREF v2 二进制头布局常量。
 const (
 	KeyFullscreen  = "kUserPreference_Fullscreen" // 0 = 窗口模式，1 = 全屏
-	KeyQualityFps  = "quality_fps"                // 整数帧率（如 30 / 60）
-	KeyQualityMode = "quality_mode"               // 字符串画质档位（如 LowPower / Presentation）
+	KeyQualityFps  = "quality_fps"                // 整数帧率（如 30 / 60 / 120）
+	KeyQualityMode = "quality_mode"               // 字符串画质档位（LowPower / Default / HighQuality / Presentation）
 
 	prefMagic       = "PREF"
 	prefVersion     = 2
@@ -170,8 +171,38 @@ func EnsureString(data []byte, key, value string) ([]byte, error) {
 	return out, nil
 }
 
+// NormalizeQualityMode 将历史或前端别名规范化为 Sky.exe 实际识别的画质字符串。
+func NormalizeQualityMode(mode string) string {
+	s := strings.TrimSpace(mode)
+	if s == "" {
+		return ""
+	}
+	switch strings.ToLower(s) {
+	case "lowpower", "low", "performance":
+		return "LowPower"
+	case "default", "balanced":
+		return "Default"
+	case "highquality", "high":
+		return "HighQuality"
+	case "presentation", "ultra":
+		return "Presentation"
+	default:
+		return s
+	}
+}
+
+// EmptyPrefBlob 构造合法的空 PREF v2 二进制模板，供首次安装无旧设置文件时初始化。
+func EmptyPrefBlob() []byte {
+	b := append([]byte(nil), prefMagic...)
+	for _, v := range []uint32{prefVersion, 0, 0, 0, 0, prefEntries} {
+		b = binary.LittleEndian.AppendUint32(b, v)
+	}
+	return b
+}
+
 // ApplyGameSettings 将显示模式、画质档位与帧率写入 PREF 数据，未请求任何项时原样返回。
 func ApplyGameSettings(data []byte, displayMode, qualityMode string, qualityFps int) ([]byte, error) {
+	qualityMode = NormalizeQualityMode(qualityMode)
 	if displayMode == "" && qualityMode == "" && qualityFps <= 0 {
 		return data, nil
 	}
@@ -204,8 +235,75 @@ func ApplyGameSettings(data []byte, displayMode, qualityMode string, qualityFps 
 	return out, nil
 }
 
+// PrepareSystemPrefs 在游戏启动前预写 Sky.exe 实际读写的系统 Roaming AppData preferences.sav。
+// Sky.exe 通过 SHGetFolderPathA(CSIDL_APPDATA) 读取该文件（忽略 APPDATA 环境变量），
+// 因此无论是否开启免 Steam，都必须直接更新该文件以使画质、帧率与显示模式生效。
+func PrepareSystemPrefs(appDataRoot, displayMode, qualityMode string, qualityFps int) {
+	qualityMode = NormalizeQualityMode(qualityMode)
+	if displayMode == "" && qualityMode == "" && qualityFps <= 0 {
+		return
+	}
+	if strings.TrimSpace(appDataRoot) == "" {
+		appDataRoot = win.RoamingAppDataDir()
+	}
+	if appDataRoot == "" {
+		return
+	}
+	target := filepath.Join(appDataRoot, "ThatGameCompany", "com.tgc.sky.win", "preferences.sav")
+	raw, err := os.ReadFile(target)
+	created := false
+	if errors.Is(err, os.ErrNotExist) {
+		raw = EmptyPrefBlob()
+		created = true
+	} else if err != nil {
+		win.Logf("[prefs] 读取系统游戏设置失败 %s: %v", target, err)
+		return
+	}
+	patched, err := ApplyGameSettings(raw, displayMode, qualityMode, qualityFps)
+	if err != nil {
+		win.Logf("[prefs] 应用系统游戏设置失败 %s: %v", target, err)
+		return
+	}
+	if created || !bytes.Equal(raw, patched) {
+		if err := writeFileAtomic(target, patched); err != nil {
+			win.Logf("[prefs] 写回系统游戏设置失败 %s: %v", target, err)
+			return
+		}
+		win.Logf("[prefs] 已应用游戏设置 display=%q quality=%q fps=%d", displayMode, qualityMode, qualityFps)
+	}
+}
+
+// mergeBatchPrefs 合并同一批次并发冷启动实例的画面偏好；存在多槽差异时以首个非空值为准并标记冲突。
+func mergeBatchPrefs(specs []LaunchSpec) (displayMode, qualityMode string, qualityFps int, conflict bool) {
+	for _, sp := range specs {
+		if d := strings.TrimSpace(sp.DisplayMode); d != "" {
+			if displayMode == "" {
+				displayMode = d
+			} else if displayMode != d {
+				conflict = true
+			}
+		}
+		if q := NormalizeQualityMode(sp.QualityMode); q != "" {
+			if qualityMode == "" {
+				qualityMode = q
+			} else if qualityMode != q {
+				conflict = true
+			}
+		}
+		if sp.QualityFps > 0 {
+			if qualityFps == 0 {
+				qualityFps = sp.QualityFps
+			} else if qualityFps != sp.QualityFps {
+				conflict = true
+			}
+		}
+	}
+	return displayMode, qualityMode, qualityFps, conflict
+}
+
 // PrepareMirrorPrefs 在游戏启动前预写镜像隔离目录中的 preferences.sav；出错仅记日志不阻断启动。
 func PrepareMirrorPrefs(mirrorDir, displayMode, qualityMode string, qualityFps int) {
+	qualityMode = NormalizeQualityMode(qualityMode)
 	if displayMode == "" && qualityMode == "" && qualityFps <= 0 {
 		return
 	}
@@ -214,6 +312,9 @@ func PrepareMirrorPrefs(mirrorDir, displayMode, qualityMode string, qualityFps i
 	fromSystem := false
 	if errors.Is(err, os.ErrNotExist) {
 		appData := os.Getenv("APPDATA")
+		if appData == "" {
+			appData = win.RoamingAppDataDir()
+		}
 		if appData == "" {
 			return
 		}

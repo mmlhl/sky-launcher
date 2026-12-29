@@ -484,6 +484,7 @@ func runWall(ready chan<- error) {
 		return
 	}
 	ApplyDarkTitleBar(hwnd)
+	ApplyAppIcon(hwnd)
 	// 同样去掉 DWM 描的那圈边框（深色顶栏上方一条灰线）
 	wallDisableNonClientFrame(hwnd)
 

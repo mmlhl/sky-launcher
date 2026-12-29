@@ -1,12 +1,13 @@
 <!-- @summary 1:1 复刻国服账号详情页（细线信息表、内联标签编辑、可折叠更多信息、绿底运行客户端卡） -->
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { ChevronDown, ExternalLink, Layers, LayoutGrid, Minimize2, Monitor, PanelLeft, Pencil, Play, Plus, RefreshCw, SlidersHorizontal, Square, Trash2, AlertTriangle } from "lucide-vue-next";
+import { ChevronDown, ExternalLink, Layers, LayoutGrid, Minimize2, Monitor, PanelLeft, Play, Plus, RefreshCw, SlidersHorizontal, Square, Tag, Trash2, AlertTriangle, X } from "lucide-vue-next";
 import { NPopconfirm } from "naive-ui";
 import { createAccountShortcut, type Account, type AccountPatch, type AppConfig, type RunningInstance } from "../api/client";
 import { useI18n } from "../i18n";
 import { useMask } from "../composables/useMask";
 import { useToast } from "../composables/useToast";
+import ChannelIcon from "../components/ChannelIcon.vue";
 
 const props = defineProps<{
   accountId: string;
@@ -78,13 +79,29 @@ const strategyDesc = computed(() => {
   return t("steam.modeStubDesc");
 });
 
+function formatQualityMode(mode: string): string {
+  switch (mode) {
+    case "LowPower":
+      return t("prefs.qualityLowPower");
+    case "Default":
+      return t("prefs.qualityDefault");
+    case "HighQuality":
+    case "High":
+      return t("prefs.qualityHigh");
+    case "Presentation":
+      return t("prefs.qualityPresentation");
+    default:
+      return mode;
+  }
+}
+
 const prefsSummaryText = computed(() => {
   const a = props.account;
   if (!a) return "";
   const parts: string[] = [];
   if (a.display_mode === "window") parts.push(t("prefs.displayWindow"));
   if (a.display_mode === "fullscreen") parts.push(t("prefs.displayFullscreen"));
-  if (a.quality_mode) parts.push(a.quality_mode);
+  if (a.quality_mode) parts.push(formatQualityMode(a.quality_mode));
   if (a.quality_fps) parts.push(`${a.quality_fps} FPS`);
   if (a.auto_enter_mode === "on") parts.push(`${t("prefs.autoEnter")}: ${t("prefs.autoEnterOn")}`);
   if (a.auto_enter_mode === "off") parts.push(`${t("prefs.autoEnter")}: ${t("prefs.autoEnterOff")}`);
@@ -132,17 +149,27 @@ function localizeStatus(status: string): string {
   <div>
     <div class="dhead">
       <div>
-        <p class="deyebrow">{{ isCurrentSteam ? "Steam" : account?.channel }}</p>
+        <p class="deyebrow">
+          <ChannelIcon
+            v-if="isCurrentSteam || account?.channel"
+            :channel="isCurrentSteam ? 'Steam' : (account?.channel || '')"
+            :size="13"
+            tinted
+          />
+          <span>{{ isCurrentSteam ? "Steam" : account?.channel }}</span>
+        </p>
         <div class="dtitle">
           <h3>{{ titleText }}</h3>
           <button v-if="!isCurrentSteam && account" class="ico" :title="t('accounts.editAccount')" @click="emit('open-settings')">
             <SlidersHorizontal />
           </button>
-          <button v-if="!isCurrentSteam && account" class="ico" :title="t('accounts.renameLabel')" @click="emit('open-settings')">
-            <Pencil />
-          </button>
           <span v-if="instance" class="pill live"><em class="dot ok live" />{{ localizeStatus(instance.status) }}</span>
-          <span v-else-if="isCurrentSteam || account?.token_valid" class="pill ok"><em class="dot ok" />{{ t("accounts.tokenReady") }}</span>
+          <template v-else-if="isCurrentSteam">
+            <span v-if="config?.steam_running && config?.steam_logged_in" class="pill ok"><em class="dot ok" />{{ t("steam.statusLoggedIn") }}</span>
+            <span v-else-if="config?.steam_running && !config?.steam_logged_in" class="pill warm"><em class="dot warm" />{{ t("steam.statusRunningNoUser") }}</span>
+            <span v-else class="pill exp"><em class="dot bad" />{{ t("steam.statusStopped") }}</span>
+          </template>
+          <span v-else-if="account?.token_valid" class="pill ok"><em class="dot ok" />{{ t("accounts.tokenReady") }}</span>
           <span v-else-if="account?.session_saved" class="pill warm"><em class="dot warm" />{{ t("accounts.sessionReady") }}</span>
           <span v-else class="pill exp"><em class="dot bad" />{{ t("accounts.tokenNeeded") }}</span>
         </div>
@@ -163,6 +190,12 @@ function localizeStatus(status: string): string {
       <AlertTriangle :size="15" />
       <span style="flex: 1">{{ t("overview.gameInvalid") }}</span>
       <button class="ctrl-btn" @click="emit('open-app-settings')">{{ t("overview.configureNow") }}</button>
+    </div>
+
+    <!-- 与本机当前 Steam 同号温和提示 -->
+    <div v-if="!isCurrentSteam && account?.matches_current_steam" class="warn-banner standalone">
+      <AlertTriangle :size="15" />
+      <span style="flex: 1">{{ t("steam.sameAsCurrentHint") }}</span>
     </div>
 
     <!-- 同游戏 UUID 重复账号合并提示 -->
@@ -186,8 +219,17 @@ function localizeStatus(status: string): string {
         <div><span>{{ t("accounts.prefsSummary") }}</span><b>{{ prefsSummaryText }}</b></div>
       </template>
       <template v-else>
-        <div><span>{{ t("steam.localStatus") }}</span><b>{{ config?.steam_running ? t("steam.statusLoggedIn") : t("steam.statusStopped") }}</b></div>
-        <div><span>{{ t("accounts.prefsSummary") }}</span><b>{{ strategyDesc }}</b></div>
+        <div>
+          <span>{{ t("steam.localStatus") }}</span>
+          <b>{{
+            config?.steam_running
+              ? config?.steam_logged_in
+                ? t("steam.statusLoggedIn")
+                : t("steam.statusRunningNoUser")
+              : t("steam.statusStopped")
+          }}</b>
+        </div>
+        <div><span>{{ t("settings.steamModeLabel") }}</span><b>{{ strategyDesc }}</b></div>
       </template>
     </div>
 
@@ -208,9 +250,11 @@ function localizeStatus(status: string): string {
         <div v-for="b in account.bindings || []" :key="b.channel" class="srow srow-wrap">
           <div class="srow-meta">
             <div class="srow-title">
+              <ChannelIcon :channel="b.channel" :size="15" tinted />
               <span>{{ b.channel }}</span>
               <template v-if="b.authorized">
                 <span v-if="b.channel === account.channel" class="pill ok">{{ t("accounts.primaryBadge") }}</span>
+                <span v-if="b.auth_route === 'protocol'" class="pill muted">{{ t("accounts.protocolRouteBadge") }}</span>
                 <span v-if="b.token_valid" class="pill ok">
                   <em class="dot ok" />
                   {{ `${t("accounts.tokenReady")}${b.token_valid_until ? ` (${b.token_valid_until})` : ""}` }}
@@ -265,9 +309,7 @@ function localizeStatus(status: string): string {
               </n-popconfirm>
             </template>
             <template v-else>
-              <span v-if="b.channel === 'Steam'" class="pill muted">{{ t("accounts.steamLinkedHint") }}</span>
               <button
-                v-else
                 type="button"
                 class="ctrl-btn accent"
                 :disabled="busy"
@@ -284,12 +326,14 @@ function localizeStatus(status: string): string {
     <!-- 内联标签编辑器（与国服结构一致） -->
     <div v-if="!isCurrentSteam && account" class="dsection">
       <div class="tagheading">
-        <p class="dseclabel tight">{{ t("accounts.tags") }} <span>{{ (account.tags || []).length }}/8</span></p>
+        <p class="dseclabel tight tag-title">
+          <Tag :size="12" class="tag-title-ico" />{{ t("accounts.tags") }} <span>{{ (account.tags || []).length }}/8</span>
+        </p>
       </div>
       <div class="tagrow">
         <span v-for="tg in account.tags || []" :key="tg" class="tagpick">
           <span>{{ tg }}</span>
-          <button class="x" @click="removeTag(tg)">×</button>
+          <button type="button" class="x" @click="removeTag(tg)"><X :size="11" /></button>
         </span>
         <span v-if="!(account.tags || []).length" class="tag-empty">{{ t("accounts.tagEmpty") }}</span>
       </div>
@@ -410,7 +454,10 @@ function localizeStatus(status: string): string {
       <span class="dot ok live" />
       <span class="ltxt">
         <b>{{ maskText(inst.label || inst.instance_id) }}</b>
-        <i>{{ inst.channel }} · {{ localizeStatus(inst.status) }} · {{ t("overview.pidLabel") }} {{ inst.pid }}</i>
+        <i>
+          <ChannelIcon :channel="inst.channel" :size="13" />
+          <span>{{ inst.channel }} · {{ localizeStatus(inst.status) }} · {{ t("overview.pidLabel") }} {{ inst.pid }}</span>
+        </i>
       </span>
       <button class="btn sm" :disabled="!canStopInstance(inst)" @click="emit('stop', inst.instance_id)">
         <Square />{{ t("actions.stop") }}
@@ -420,6 +467,50 @@ function localizeStatus(status: string): string {
 </template>
 
 <style scoped>
+.dhead {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: var(--bg);
+  padding-top: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+}
+
+.deyebrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tag-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tag-title-ico {
+  color: var(--faint);
+  flex: none;
+}
+
+.tag-title > span {
+  margin-left: 1px;
+}
+
+.tagpick .x {
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+}
+
+.drun i {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
 .drun-head {
   display: flex;
   align-items: center;

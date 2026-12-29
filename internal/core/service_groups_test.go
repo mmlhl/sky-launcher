@@ -121,10 +121,10 @@ func TestDockStateHubAndServiceGroups(t *testing.T) {
 		t.Fatalf("分离后源容器状态异常: %+v err=%v", stAAfterDetach, err)
 	}
 
-	// 将分窗容器合回 dock-a，并验证 MergeHint
-	mergedBack, err := svc.DockHub().MergeDockInto(detached.DockID, "dock-a", "right")
-	if err != nil || mergedBack.MergeHint != "right" || len(mergedBack.AccountIDs) != 3 {
-		t.Fatalf("MergeDockInto(detached -> dock-a) 异常: %+v err=%v", mergedBack, err)
+	// 将分窗容器合回 dock-a 主区，并验证 MergeHint 与 PrimaryKeys 同步更新
+	mergedBack, err := svc.DockHub().MergeDockInto(detached.DockID, "dock-a", "center")
+	if err != nil || mergedBack.MergeHint != "center" || len(mergedBack.AccountIDs) != 3 || len(mergedBack.PrimaryKeys) == 0 || mergedBack.PrimaryKeys[0] != "acc-3" {
+		t.Fatalf("MergeDockInto(detached -> dock-a center) 异常: %+v err=%v", mergedBack, err)
 	}
 
 	// 关闭单个游戏槽位（非最后一个）

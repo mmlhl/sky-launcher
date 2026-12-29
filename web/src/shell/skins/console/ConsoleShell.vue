@@ -1,10 +1,11 @@
 <!-- @summary 1:1 复刻国服 ConsoleShell 主壳层（切换非账号页自动隐藏账号列，设置弹出居中模态框） -->
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from "vue";
-import { Flame, LayoutGrid, Layers, Globe, Settings, Languages } from "lucide-vue-next";
+import { LayoutGrid, Layers, Globe, Settings, Languages } from "lucide-vue-next";
 import type { RunningInstance } from "../../../api/client";
 import type { ShellState, WorkspaceTab } from "../../contract";
 import { useI18n, type LocaleCode } from "../../../i18n";
+import AppLogo from "../../../components/AppLogo.vue";
 import ConsoleAccountList from "./ConsoleAccountList.vue";
 import BatchBar from "../../../components/BatchBar.vue";
 import ToastHost from "../../../components/ToastHost.vue";
@@ -104,7 +105,7 @@ function toggleLocale() {
 <template>
   <div class="win">
     <div class="rail">
-      <span class="rlogo" :title="t('app.name')"><Flame /></span>
+      <span class="rlogo" :title="t('app.name')"><AppLogo :size="22" variant="mark" /></span>
       <button
         class="rico"
         :class="{ on: state.activeTab === 'accounts' }"
@@ -166,7 +167,7 @@ function toggleLocale() {
         @keydown.right.prevent="resizeRail(12)"
       />
 
-      <div class="det"><slot /></div>
+      <div class="det" :class="{ 'has-batch': state.checkedIds.length > 0 }"><slot /></div>
     </template>
 
     <div v-else class="full-pane"><slot /></div>
@@ -189,3 +190,14 @@ function toggleLocale() {
     <ToastHost :lifted="state.activeTab === 'accounts' && state.checkedIds.length > 0" />
   </div>
 </template>
+
+<style scoped>
+.det.has-batch {
+  padding-bottom: 92px;
+}
+
+.rlogo .app-logo {
+  width: 22px;
+  height: 22px;
+}
+</style>

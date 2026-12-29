@@ -1,4 +1,4 @@
-// @summary 文件系统硬链接、Steam 国际服安装目录探测与镜像根目录计算
+// @summary 文件系统硬链接、Steam 国际服安装目录探测、系统 AppData 获取与镜像根目录计算
 package win
 
 import (
@@ -6,9 +6,33 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
+
+const csidlAppData = 0x001A
+
+var (
+	modShell32FS          = windows.NewLazySystemDLL("shell32.dll")
+	procSHGetFolderPathFS = modShell32FS.NewProc("SHGetFolderPathW")
+)
+
+// RoamingAppDataDir 通过 SHGetFolderPathW(CSIDL_APPDATA) 获取与 Sky.exe 一致的真实 Roaming AppData 路径。
+func RoamingAppDataDir() string {
+	var buf [syscall.MAX_PATH]uint16
+	if r1, _, _ := procSHGetFolderPathFS.Call(0, csidlAppData, 0, 0, uintptr(unsafe.Pointer(&buf[0]))); r1 == 0 {
+		if dir := strings.TrimSpace(syscall.UTF16ToString(buf[:])); dir != "" {
+			return dir
+		}
+	}
+	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		return dir
+	}
+	return strings.TrimSpace(os.Getenv("APPDATA"))
+}
 
 // CreateHardLink 在同卷内创建 NTFS 硬链接。
 func CreateHardLink(dst, src string) error {

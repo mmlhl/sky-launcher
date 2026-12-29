@@ -220,6 +220,7 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 	}
 
 	ApplyDarkTitleBar(hwnd)
+	ApplyAppIcon(hwnd)
 	if cfg.Silent {
 		HideWindow(hwnd)
 	} else {
@@ -411,7 +412,23 @@ func oauthInitScript() string {
   } catch (e) {}
 
   if (location.href.indexOf("https://live.radiance.thatgamecompany.com/account/auth/oauth_signin") === 0) {
+    // Steam OpenID 中转页自带 &mobileminimal=1 会隐藏右侧二维码，仅在中转域名移除该展示参数以启用网页扫码登录。
+    var fixSteamRefresh = function() {
+      var metas = document.querySelectorAll('meta[http-equiv="Refresh"], meta[http-equiv="refresh"]');
+      for (var i = 0; i < metas.length; i++) {
+        var c = metas[i].getAttribute("content") || "";
+        var m = c.match(/URL=(.+)$/i);
+        if (m && m[1] && m[1].indexOf("steamcommunity.com/openid/login") >= 0 && m[1].indexOf("mobileminimal=1") >= 0) {
+          var nextUrl = m[1].replace(/[&?]mobileminimal=1\b/i, "");
+          metas[i].parentNode && metas[i].parentNode.removeChild(metas[i]);
+          location.replace(nextUrl);
+          return true;
+        }
+      }
+      return false;
+    };
     var paint = function() {
+      if (fixSteamRefresh()) return;
       if (!document.documentElement) return;
       document.documentElement.style.background = "#101012";
       if (document.body && !document.getElementById("__sky_loading")) {
@@ -573,16 +590,21 @@ func callCDP(wvPtr unsafe.Pointer, method, paramsJSON string, cb func(hr uintptr
 	}
 }
 
-func useMobileUserAgent(channel string) bool {
-	return strings.EqualFold(strings.TrimSpace(channel), "Huawei")
+func useMobileUserAgent(_ string) bool {
+	// 全渠道保持原生桌面 WebView2 UA，确保华为与 Steam 登录页原生展示扫码二维码且不触发额外风控。
+	return false
 }
 
-// oauthWindowSize 按渠道返回初始窗口尺寸：Facebook 桌面登录页校验 wd 视口指纹，需标准桌面宽高比；其余渠道保持紧凑竖窗。
+// oauthWindowSize 按渠道返回初始窗口尺寸：Huawei / Steam / Facebook 需桌面宽窗以完整展示扫码二维码或桌面布局。
 func oauthWindowSize(channel string) (int, int) {
-	if strings.EqualFold(strings.TrimSpace(channel), "Facebook") {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "facebook", "huawei":
 		return 960, 720
+	case "steam":
+		return 940, 740
+	default:
+		return 430, 760
 	}
-	return 430, 760
 }
 
 func isAntiBotCookie(name string) bool {

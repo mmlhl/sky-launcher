@@ -27,7 +27,21 @@ type AccountPatch struct {
 	AutoEnterMode *string   `json:"auto_enter_mode,omitempty"`
 }
 
-// ListAccounts 返回全部账号，并计算各绑定渠道凭证状态与同 TgcUUID 重复账号提示。
+// AccountMatchesSteamID 判断账号是否绑定或关联了指定的 SteamID64（用于识别与本机当前 Steam 客户端登录的同一账号）。
+func AccountMatchesSteamID(acc Account, activeSteamID string) bool {
+	activeSteamID = strings.TrimSpace(activeSteamID)
+	if activeSteamID == "" {
+		return false
+	}
+	for _, b := range acc.Bindings {
+		if b.Channel == auth.ChannelSteam && strings.TrimSpace(b.PlayerID) == activeSteamID {
+			return true
+		}
+	}
+	return false
+}
+
+// ListAccounts 返回全部账号，并计算各绑定渠道凭证状态、当前 Steam 冲突标记与同 TgcUUID 重复账号提示。
 func (s *Store) ListAccounts() ([]Account, error) {
 	s.mu.Lock()
 	list, err := s.readAccountsLocked()
@@ -36,8 +50,11 @@ func (s *Store) ListAccounts() ([]Account, error) {
 		return nil, err
 	}
 
+	activeSteamID := win.DetectSteamStatus().SteamID64
 	byUUID := make(map[string][]DuplicateRef)
 	for i := range list {
+		list[i].QualityMode = runtime.NormalizeQualityMode(list[i].QualityMode)
+		list[i].MatchesCurrentSteam = AccountMatchesSteamID(list[i], activeSteamID)
 		s.refreshAccountTokenState(&list[i])
 		if list[i].TgcUUID != "" {
 			byUUID[list[i].TgcUUID] = append(byUUID[list[i].TgcUUID], DuplicateRef{
@@ -92,7 +109,7 @@ func (s *Store) UpsertFromOAuth(targetAccountID string, cred *auth.Credential, p
 			if tgcUUID != "" && list[i].TgcUUID == "" {
 				list[i].TgcUUID = tgcUUID
 			}
-			upsertAuthorizedBinding(&list[i], cred.Channel, cred.PlayerID, alias, now)
+			upsertAuthorizedBinding(&list[i], cred.Channel, cred.PlayerID, alias, cred.AuthRoute, now)
 			applyServerLinks(&list[i], profile)
 			list[i].LastLoginAt = now
 			list[i].LastError = ""
@@ -118,6 +135,9 @@ func (s *Store) UpsertFromOAuth(targetAccountID string, cred *auth.Credential, p
 			if b.Channel == cred.Channel && b.PlayerID == cred.PlayerID && (b.Authorized || b.LastLoginAt != "") {
 				if alias != "" {
 					b.Alias = alias
+				}
+				if cred.AuthRoute != "" {
+					b.AuthRoute = cred.AuthRoute
 				}
 				b.Authorized = true
 				b.LastLoginAt = now
@@ -178,6 +198,7 @@ func (s *Store) UpsertFromOAuth(targetAccountID string, cred *auth.Credential, p
 			Channel:     cred.Channel,
 			PlayerID:    cred.PlayerID,
 			Alias:       alias,
+			AuthRoute:   cred.AuthRoute,
 			Authorized:  true,
 			LastLoginAt: now,
 		}},
@@ -227,12 +248,15 @@ func (s *Store) ApplyTgcProfile(accountID string, profile *auth.TgcProfile) (Acc
 	return Account{}, nil, errors.New("未找到指定账号")
 }
 
-func upsertAuthorizedBinding(acc *Account, ch auth.Channel, playerID, alias, now string) {
+func upsertAuthorizedBinding(acc *Account, ch auth.Channel, playerID, alias string, route auth.RouteKind, now string) {
 	for j := range acc.Bindings {
 		if acc.Bindings[j].Channel == ch {
 			acc.Bindings[j].PlayerID = playerID
 			if alias != "" {
 				acc.Bindings[j].Alias = alias
+			}
+			if route != "" {
+				acc.Bindings[j].AuthRoute = route
 			}
 			acc.Bindings[j].Authorized = true
 			acc.Bindings[j].LastLoginAt = now
@@ -244,6 +268,7 @@ func upsertAuthorizedBinding(acc *Account, ch auth.Channel, playerID, alias, now
 		Channel:     ch,
 		PlayerID:    playerID,
 		Alias:       alias,
+		AuthRoute:   route,
 		Authorized:  true,
 		LastLoginAt: now,
 	})
@@ -538,7 +563,7 @@ func (s *Store) UpdateAccount(id string, patch AccountPatch) (Account, error) {
 			list[i].Tags = normalizeTags(*patch.Tags)
 		}
 		if patch.QualityMode != nil {
-			list[i].QualityMode = strings.TrimSpace(*patch.QualityMode)
+			list[i].QualityMode = runtime.NormalizeQualityMode(*patch.QualityMode)
 		}
 		if patch.QualityFps != nil {
 			list[i].QualityFps = *patch.QualityFps

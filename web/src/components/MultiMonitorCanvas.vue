@@ -1,7 +1,7 @@
 <!-- @summary 交互式多屏容器画布（按比例渲染物理显示器、拖拽移动/缩放容器框并实时预览内部预设槽位） -->
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from "vue";
-import { RefreshCw } from "lucide-vue-next";
+import { RefreshCw, Star } from "lucide-vue-next";
 import type { DockContainer, MonitorInfo } from "../api/client";
 import { useI18n } from "../i18n";
 import { DOCK_CHROME, DEFAULT_TARGET, solvePreset } from "../dock/presetMath";
@@ -79,16 +79,34 @@ function toCanvasPct(r: { x: number; y: number; w: number; h: number }) {
   };
 }
 
+function presetLabel(preset: string): string {
+  switch (preset) {
+    case "grid":
+      return t("groups.presetGrid");
+    case "auto":
+      return t("groups.presetAuto");
+    case "top":
+      return t("groups.presetTop");
+    case "right":
+      return t("groups.presetRight");
+    case "dual":
+      return t("groups.presetDual");
+    case "custom":
+      return t("groups.presetCustom");
+    default:
+      return preset;
+  }
+}
+
 function dockSlotPreview(d: DockContainer) {
+  if (d.account_ids.length === 0) return [];
   const rect = effectiveDockRect(d);
-  const keys = d.account_ids.length > 0 ? d.account_ids : ["preview-1", "preview-2"];
   const preset = d.preset === "custom" ? "auto" : d.preset;
-  const res = solvePreset(preset, keys, rect.w, rect.h, DOCK_CHROME, d.primary_keys || [], DEFAULT_TARGET);
-  const primarySet = new Set(d.primary_keys || []);
-  return res.items.map((item, idx) => ({
+  const res = solvePreset(preset, d.account_ids, rect.w, rect.h, DOCK_CHROME, d.primary_keys || [], DEFAULT_TARGET);
+  return res.items.map((item) => ({
     key: item.key,
-    label: d.account_ids.length > 0 ? props.labelForAccount(item.key) : `#${idx + 1}`,
-    isPrimary: primarySet.has(item.key) || (primarySet.size === 0 && idx === 0),
+    label: props.labelForAccount(item.key),
+    isPrimary: d.preset !== "grid" && item.zone === "center",
     style: {
       left: `${(item.x / rect.w) * 100}%`,
       top: `${(item.y / rect.h) * 100}%`,
@@ -183,18 +201,24 @@ onUnmounted(() => dragCleanup?.());
       >
         <div class="lg-dock-box-bar">
           <span class="ellipsis">{{ dock.name }}</span>
-          <span class="mono">{{ dock.preset }}</span>
+          <span class="lg-dock-preset">{{ presetLabel(dock.preset) }}</span>
         </div>
         <div class="lg-dock-box-slots">
-          <div
-            v-for="item in dockSlotPreview(dock)"
-            :key="item.key"
-            class="lg-mini-slot"
-            :class="{ primary: item.isPrimary }"
-            :style="item.style"
-          >
-            <span class="ellipsis">{{ item.isPrimary ? "★ " : "" }}{{ item.label }}</span>
-          </div>
+          <div v-if="dock.account_ids.length === 0" class="lg-empty-dock">{{ t("groups.emptyContainerHint") }}</div>
+          <template v-else>
+            <div
+              v-for="item in dockSlotPreview(dock)"
+              :key="item.key"
+              class="lg-mini-slot"
+              :class="{ primary: item.isPrimary }"
+              :style="item.style"
+            >
+              <span class="lg-mini-slot-inner">
+                <Star v-if="item.isPrimary" :size="11" fill="currentColor" class="lg-mini-star" />
+                <span class="ellipsis">{{ item.label }}</span>
+              </span>
+            </div>
+          </template>
         </div>
         <div class="lg-dock-resize" @mousedown.stop="startDockDrag(idx, 'resize', $event)" />
       </div>
@@ -235,11 +259,25 @@ onUnmounted(() => dragCleanup?.());
   font-size: 10px; color: var(--acc-text);
 }
 .lg-dock-box-slots { position: relative; flex: 1; min-height: 0; }
+.lg-dock-preset { flex: none; opacity: 0.85; }
+.lg-empty-dock {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  padding: 8px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--faint);
+}
 .lg-mini-slot {
   position: absolute; display: grid; place-items: center; padding: 2px;
   border: 1px solid rgba(216, 180, 124, 0.45); border-radius: 3px;
   background: rgba(16, 16, 18, 0.72); font-size: 10px; color: var(--tx); overflow: hidden;
 }
+.lg-mini-slot-inner {
+  display: inline-flex; align-items: center; gap: 3px; max-width: 100%; min-width: 0;
+}
+.lg-mini-star { flex: none; }
 .lg-mini-slot.primary { border-color: var(--acc); background: rgba(216, 180, 124, 0.22); color: var(--acc-text); font-weight: 600; }
 .lg-dock-resize {
   position: absolute; right: 0; bottom: 0; width: 12px; height: 12px; cursor: nwse-resize;

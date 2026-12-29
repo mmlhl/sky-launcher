@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"sky-launcher/internal/runtime"
 )
 
 const (
@@ -314,7 +316,7 @@ func normalizeLaunchGroup(g LaunchGroup, existing []LaunchGroup) (LaunchGroup, e
 	}
 
 	g.DisplayMode = strings.TrimSpace(g.DisplayMode)
-	g.QualityMode = strings.TrimSpace(g.QualityMode)
+	g.QualityMode = runtime.NormalizeQualityMode(g.QualityMode)
 	if g.QualityFps < 0 {
 		g.QualityFps = 0
 	}
@@ -387,7 +389,7 @@ func normalizeGroupSlots(slots []GroupSlot) []GroupSlot {
 		}
 		seen[slot.AccountID] = true
 		slot.DisplayMode = strings.TrimSpace(slot.DisplayMode)
-		slot.QualityMode = strings.TrimSpace(slot.QualityMode)
+		slot.QualityMode = runtime.NormalizeQualityMode(slot.QualityMode)
 		if slot.QualityFps < 0 {
 			slot.QualityFps = 0
 		}

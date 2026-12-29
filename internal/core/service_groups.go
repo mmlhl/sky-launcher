@@ -188,7 +188,34 @@ func (s *Service) LaunchGroup(ctx context.Context, groupID string, skipFailed bo
 		}
 		s.runtime.ArrangeByRectsWhenReady(targets, zOrder, g.SmallWindow, minW, minH)
 	} else if g.Mode == GroupModeDock && len(g.Docks) > 0 && s.dockHub != nil {
-		s.dockHub.RegisterFromGroup(g, res.Instances, mons)
+		dockGroup := g
+		if len(res.Skipped) > 0 {
+			skippedSet := make(map[string]bool, len(res.Skipped))
+			for _, sk := range res.Skipped {
+				skippedSet[sk.ID] = true
+			}
+			docksCopy := make([]DockContainer, 0, len(g.Docks))
+			for _, d := range g.Docks {
+				dc := d
+				dc.AccountIDs = make([]string, 0, len(d.AccountIDs))
+				for _, id := range d.AccountIDs {
+					if !skippedSet[id] {
+						dc.AccountIDs = append(dc.AccountIDs, id)
+					}
+				}
+				dc.PrimaryKeys = make([]string, 0, len(d.PrimaryKeys))
+				for _, id := range d.PrimaryKeys {
+					if !skippedSet[id] {
+						dc.PrimaryKeys = append(dc.PrimaryKeys, id)
+					}
+				}
+				if len(dc.AccountIDs) > 0 {
+					docksCopy = append(docksCopy, dc)
+				}
+			}
+			dockGroup.Docks = docksCopy
+		}
+		s.dockHub.RegisterFromGroup(dockGroup, res.Instances, mons)
 	}
 
 	if g.AutoWall && !s.WallOpen() {
@@ -461,9 +488,10 @@ func (h *DockStateHub) RegisterFromGroup(g LaunchGroup, insts []*runtime.Instanc
 			h.removeOrderLocked(oldID)
 		}
 	}
+	accLabels := h.accountLabelMap()
 	specs := make([]win.WebDockSpec, 0, len(g.Docks))
 	for _, d := range g.Docks {
-		state := buildDockRuntimeState(g.ID, d, mons, instByID)
+		state := buildDockRuntimeState(g.ID, d, mons, instByID, accLabels)
 		if _, exists := h.docks[d.ID]; !exists {
 			h.order = append(h.order, d.ID)
 		}
@@ -503,6 +531,7 @@ func (h *DockStateHub) RegisterFromGroup(g LaunchGroup, insts []*runtime.Instanc
 func (h *DockStateHub) SyncDockConfig(g LaunchGroup, dockID string) {
 	mons := win.ListMonitors()
 	instByID := h.liveInstanceMap()
+	accLabels := h.accountLabelMap()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -513,7 +542,7 @@ func (h *DockStateHub) SyncDockConfig(g LaunchGroup, dockID string) {
 		if _, exists := h.docks[d.ID]; !exists {
 			continue
 		}
-		h.docks[d.ID] = buildDockRuntimeState(g.ID, d, mons, instByID)
+		h.docks[d.ID] = buildDockRuntimeState(g.ID, d, mons, instByID, accLabels)
 	}
 }
 
@@ -543,12 +572,13 @@ func (h *DockStateHub) GetDockRuntimeState(dockID string) (DockRuntimeState, err
 	h.mu.RUnlock()
 
 	if cloned == nil && dockID != "" && h.svc != nil && h.svc.store != nil {
+		accLabels := h.accountLabelMap()
 		if groups, err := h.svc.store.ListGroups(); err == nil {
 			mons := win.ListMonitors()
 			for _, g := range groups {
 				for _, d := range g.Docks {
 					if d.ID == dockID {
-						st := buildDockRuntimeState(g.ID, d, mons, instByID)
+						st := buildDockRuntimeState(g.ID, d, mons, instByID, accLabels)
 						st.Active = false
 						return *st, nil
 					}
@@ -560,7 +590,7 @@ func (h *DockStateHub) GetDockRuntimeState(dockID string) (DockRuntimeState, err
 		return DockRuntimeState{}, errors.New("未找到指定的活动容器")
 	}
 
-	recomputeDockSlots(cloned, instByID)
+	recomputeDockSlots(cloned, instByID, h.accountLabelMap())
 	return *cloned, nil
 }
 
@@ -593,6 +623,7 @@ func (h *DockStateHub) SaveDockRuntimeConfig(opts DockSaveOptions) (DockRuntimeS
 	}
 
 	instByID := h.liveInstanceMap()
+	accLabels := h.accountLabelMap()
 	var persistToGroup bool
 
 	h.mu.Lock()
@@ -622,7 +653,7 @@ func (h *DockStateHub) SaveDockRuntimeConfig(opts DockSaveOptions) (DockRuntimeS
 			st.WorkArea = win.WorkArea{X: opts.X, Y: opts.Y, W: opts.W, H: opts.H}
 		}
 		st.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
-		recomputeDockSlots(st, instByID)
+		recomputeDockSlots(st, instByID, accLabels)
 	} else {
 		persistToGroup = groupID != ""
 		hasLayout = opts.LayoutJSON != nil
@@ -649,7 +680,7 @@ func (h *DockStateHub) SaveDockRuntimeConfig(opts DockSaveOptions) (DockRuntimeS
 			mons := win.ListMonitors()
 			for _, d := range updatedGroup.Docks {
 				if d.ID == dockID {
-					built := buildDockRuntimeState(updatedGroup.ID, d, mons, instByID)
+					built := buildDockRuntimeState(updatedGroup.ID, d, mons, instByID, accLabels)
 					built.Active = false
 					return *built, nil
 				}
@@ -722,14 +753,14 @@ func (h *DockStateHub) DetachDockSlot(sourceDockID, accountID string, x, y, w, h
 		}
 	}
 
-	closeSource := false
-	if len(src.AccountIDs) == 0 {
+	closeSource := len(src.AccountIDs) == 0
+	accLabels := h.accountLabelMap()
+	if closeSource {
 		delete(h.docks, sourceDockID)
 		h.removeOrderLocked(sourceDockID)
-		closeSource = true
 	} else {
 		src.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
-		recomputeDockSlots(src, instByID)
+		recomputeDockSlots(src, instByID, accLabels)
 	}
 
 	resolvedWA := resolveDetachedWorkArea(srcWorkArea, mons, x, y, w, hgt)
@@ -752,7 +783,7 @@ func (h *DockStateHub) DetachDockSlot(sourceDockID, accountID string, x, y, w, h
 		Active:        true,
 		UpdatedAt:     time.Now().Format("2006-01-02 15:04:05"),
 	}
-	recomputeDockSlots(newDock, instByID)
+	recomputeDockSlots(newDock, instByID, accLabels)
 	h.docks[newDockID] = newDock
 	h.order = append(h.order, newDockID)
 
@@ -798,6 +829,7 @@ func (h *DockStateHub) MergeDockInto(sourceDockID, targetDockID, targetZone stri
 
 	instByID := h.liveInstanceMap()
 
+	accLabels := h.accountLabelMap()
 	h.mu.Lock()
 	src, okSrc := h.docks[sourceDockID]
 	dst, okDst := h.docks[targetDockID]
@@ -805,12 +837,32 @@ func (h *DockStateHub) MergeDockInto(sourceDockID, targetDockID, targetZone stri
 		h.mu.Unlock()
 		return DockRuntimeState{}, errors.New("源容器或目标容器未处于活动状态")
 	}
-	combined := append([]string{}, dst.AccountIDs...)
-	combined = append(combined, src.AccountIDs...)
+	var combined []string
+	switch targetZone {
+	case "center", "top":
+		// 合并到主区或顶部栏时，将合入账号前置，便于前端与预设引擎优先分配目标区域。
+		combined = append(combined, src.AccountIDs...)
+		combined = append(combined, dst.AccountIDs...)
+	default:
+		combined = append(combined, dst.AccountIDs...)
+		combined = append(combined, src.AccountIDs...)
+	}
 	dst.AccountIDs = dedupeNonEmptyStrings(combined)
+	if targetZone == "center" && len(src.AccountIDs) > 0 {
+		if dst.Preset == DockPresetDual {
+			nextPri := append([]string{src.AccountIDs[0]}, dst.PrimaryKeys...)
+			nextPri = dedupeNonEmptyStrings(nextPri)
+			if len(nextPri) > 2 {
+				nextPri = nextPri[:2]
+			}
+			dst.PrimaryKeys = nextPri
+		} else {
+			dst.PrimaryKeys = []string{src.AccountIDs[0]}
+		}
+	}
 	dst.MergeHint = targetZone
 	dst.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
-	recomputeDockSlots(dst, instByID)
+	recomputeDockSlots(dst, instByID, accLabels)
 	delete(h.docks, sourceDockID)
 	h.removeOrderLocked(sourceDockID)
 	out := cloneDockState(dst)
@@ -907,7 +959,7 @@ func (h *DockStateHub) CloseDockGame(ctx context.Context, dockID, accountID stri
 	}
 
 	st.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
-	recomputeDockSlots(st, instAfter)
+	recomputeDockSlots(st, instAfter, h.accountLabelMap())
 	out := cloneDockState(st)
 	h.populateOtherDocksLocked(&out)
 	h.mu.Unlock()
@@ -1028,7 +1080,24 @@ func (h *DockStateHub) liveInstanceMap() map[string]runtime.Instance {
 	return out
 }
 
-func buildDockRuntimeState(groupID string, d DockContainer, mons []win.MonitorInfo, instByID map[string]runtime.Instance) *DockRuntimeState {
+func (h *DockStateHub) accountLabelMap() map[string]string {
+	out := map[string]string{
+		CurrentSteamAccountID: "Steam",
+	}
+	if h.svc == nil || h.svc.store == nil {
+		return out
+	}
+	if accs, err := h.svc.store.ListAccounts(); err == nil {
+		for _, a := range accs {
+			if strings.TrimSpace(a.Label) != "" {
+				out[a.ID] = strings.TrimSpace(a.Label)
+			}
+		}
+	}
+	return out
+}
+
+func buildDockRuntimeState(groupID string, d DockContainer, mons []win.MonitorInfo, instByID map[string]runtime.Instance, accLabels map[string]string) *DockRuntimeState {
 	wa := resolveDockWorkArea(d, mons)
 	st := &DockRuntimeState{
 		DockID:        d.ID,
@@ -1045,11 +1114,11 @@ func buildDockRuntimeState(groupID string, d DockContainer, mons []win.MonitorIn
 		Active:        true,
 		UpdatedAt:     time.Now().Format("2006-01-02 15:04:05"),
 	}
-	recomputeDockSlots(st, instByID)
+	recomputeDockSlots(st, instByID, accLabels)
 	return st
 }
 
-func recomputeDockSlots(st *DockRuntimeState, instByID map[string]runtime.Instance) {
+func recomputeDockSlots(st *DockRuntimeState, instByID map[string]runtime.Instance, accLabels map[string]string) {
 	slots := make([]DockSlotState, 0, len(st.AccountIDs))
 	presetItems := make(map[string]win.PresetItem, len(st.AccountIDs))
 
@@ -1065,9 +1134,13 @@ func recomputeDockSlots(st *DockRuntimeState, instByID map[string]runtime.Instan
 	}
 
 	for _, accID := range st.AccountIDs {
+		lbl := accID
+		if name := strings.TrimSpace(accLabels[accID]); name != "" {
+			lbl = name
+		}
 		slot := DockSlotState{
 			AccountID: accID,
-			Label:     accID,
+			Label:     lbl,
 		}
 		if inst, ok := instByID[accID]; ok {
 			slot.PID = inst.PID

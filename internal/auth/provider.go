@@ -29,6 +29,7 @@ type Credential struct {
 	Alias     string    `json:"alias"`
 	Token     string    `json:"token"`
 	ExpiresAt time.Time `json:"expires_at"`
+	AuthRoute RouteKind `json:"auth_route,omitempty"`
 }
 
 // AcquireOptions 描述单次取票或静默续期参数。

@@ -24,6 +24,15 @@ type LaunchFailure struct {
 	Error   string `json:"error"`
 }
 
+// LaunchSkipped 描述多选启动时因同号冲突（如与当前本机 Steam 为同一账号）被自动去重跳过的账号。
+type LaunchSkipped struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Reason    string `json:"reason"`
+	KeptID    string `json:"kept_id,omitempty"`
+	KeptLabel string `json:"kept_label,omitempty"`
+}
+
 // SlotLaunchOverride 描述启动组中单个账号槽位的画面覆盖参数。
 type SlotLaunchOverride struct {
 	DisplayMode string `json:"display_mode,omitempty"`
@@ -48,10 +57,11 @@ type LaunchOptions struct {
 	SuppressAutoArrange bool                          `json:"-"`
 }
 
-// LaunchResult 描述单/多开启动结果（支持部分失败后由用户确认跳过）。
+// LaunchResult 描述单/多开启动结果（支持部分失败跳过确认与同号自动去重反馈）。
 type LaunchResult struct {
 	Instances   []*runtime.Instance `json:"instances,omitempty"`
 	Failed      []LaunchFailure     `json:"failed,omitempty"`
+	Skipped     []LaunchSkipped     `json:"skipped,omitempty"`
 	NeedConfirm bool                `json:"need_confirm,omitempty"`
 	ReadyIDs    []string            `json:"ready_ids,omitempty"`
 }
@@ -82,6 +92,11 @@ func (s *Service) LaunchAccountsWithOptions(ctx context.Context, opts LaunchOpti
 		mirrorRoot = win.DefaultMirrorRoot(cfg.GameDir)
 	}
 	steamSt := win.DetectSteamStatus()
+	filteredIDs, skipped, conflictErr := s.dedupeLaunchIDs(ids, steamSt)
+	if conflictErr != nil {
+		return LaunchResult{Skipped: skipped}, conflictErr
+	}
+	ids = filteredIDs
 
 	type slotPrep struct {
 		id      string
@@ -123,20 +138,6 @@ func (s *Service) LaunchAccountsWithOptions(ctx context.Context, opts LaunchOpti
 		preps[i].channel = acc.Channel
 		preps[i].acc = &acc
 
-		if acc.Channel == auth.ChannelSteam && len(acc.Bindings) <= 1 {
-			if !steamSt.Running {
-				preps[i].err = errors.New("Steam 客户端未运行，无法启动 Steam 账号")
-				continue
-			}
-			netProf, tErr := s.tunnel.Prepare(ctx, acc.ID)
-			if tErr != nil {
-				preps[i].err = fmt.Errorf("准备加速隧道失败: %w", tErr)
-				continue
-			}
-			preps[i].spec = s.buildBaseSpec(acc.ID, acc.Label, cfg, mirrorRoot, acc.Channel, false, true, netProf.HTTPProxy, netProf.Env, &acc)
-			continue
-		}
-
 		if cfg.SteamMode == SteamModeNative && !steamSt.Running {
 			preps[i].err = errors.New("当前设置为仅原版 Steam 模式，请先启动 Steam 客户端")
 			continue
@@ -152,12 +153,9 @@ func (s *Service) LaunchAccountsWithOptions(ctx context.Context, opts LaunchOpti
 		preps[i].cands = cands
 		preps[i].spec = s.buildBaseSpec(acc.ID, acc.Label, cfg, mirrorRoot, acc.Channel, useStub, false, netProf.HTTPProxy, netProf.Env, &acc)
 
-		// Level 1：优先命中任一候选渠道的有效 DPAPI 缓存凭证
+		// Level 1：优先命中任一候选渠道（含网页/扫码 Steam）的有效 DPAPI 缓存凭证
 		var cachedCred *auth.Credential
 		for _, ch := range cands {
-			if ch == auth.ChannelSteam {
-				continue
-			}
 			if cred, cErr := s.store.LoadCredential(acc.ID, ch); cErr == nil && cred != nil && time.Until(cred.ExpiresAt) > 5*time.Minute {
 				cachedCred = cred
 				break
@@ -258,10 +256,10 @@ func (s *Service) LaunchAccountsWithOptions(ctx context.Context, opts LaunchOpti
 		if len(failed) > 0 {
 			msg = failed[0].Error
 		}
-		return LaunchResult{Failed: failed}, errors.New(msg)
+		return LaunchResult{Failed: failed, Skipped: skipped}, errors.New(msg)
 	}
 	if len(failed) > 0 && !opts.SkipFailed {
-		return LaunchResult{Failed: failed, NeedConfirm: true, ReadyIDs: readyIDs}, nil
+		return LaunchResult{Failed: failed, Skipped: skipped, NeedConfirm: true, ReadyIDs: readyIDs}, nil
 	}
 
 	insts, lErr := s.runtime.LaunchBatch(ctx, readySpecs)
@@ -294,15 +292,166 @@ func (s *Service) LaunchAccountsWithOptions(ctx context.Context, opts LaunchOpti
 		}
 		s.RefreshWall()
 	}
-	return LaunchResult{Instances: insts, Failed: failed, ReadyIDs: readyIDs}, lErr
+	return LaunchResult{Instances: insts, Failed: failed, Skipped: skipped, ReadyIDs: readyIDs}, lErr
+}
+
+// dedupeLaunchIDs 在多选与启动前自动识别并去重同一游戏账号：
+// 1) 同时包含本机当前 Steam (steam-current) 与匹配当前 SteamID64 的网页/扫码或关联账号时，保留原生 steam-current 并跳过重复项；
+// 2) 同时包含同 TgcUUID 或同 SteamID 的多个已添加账号时，保留先出现的账号并跳过重复项；
+// 3) 若冲突账号已在运行中，多开自动跳过、单开返回防顶号提示。
+func (s *Service) dedupeLaunchIDs(rawIDs []string, steamSt win.SteamStatus) ([]string, []LaunchSkipped, error) {
+	allAccs, _ := s.store.ListAccounts()
+	accByID := make(map[string]Account, len(allAccs))
+	for _, a := range allAccs {
+		accByID[a.ID] = a
+	}
+
+	hasCurrentSteam := false
+	for _, id := range rawIDs {
+		if id == CurrentSteamAccountID {
+			hasCurrentSteam = true
+			break
+		}
+	}
+
+	activeSteamID := strings.TrimSpace(steamSt.SteamID64)
+	runningSteamCurrent := false
+	runningMatchCurrentSteamLabel := ""
+	runningMatchCurrentSteamID := ""
+	if s.runtime != nil {
+		for _, inst := range s.runtime.List() {
+			if inst.InstanceID == CurrentSteamAccountID {
+				runningSteamCurrent = true
+			} else if activeSteamID != "" {
+				if acc, ok := accByID[inst.InstanceID]; ok && AccountMatchesSteamID(acc, activeSteamID) {
+					runningMatchCurrentSteamID = acc.ID
+					runningMatchCurrentSteamLabel = acc.Label
+				}
+			}
+		}
+	}
+
+	kept := make([]string, 0, len(rawIDs))
+	var skipped []LaunchSkipped
+	seenID := make(map[string]bool, len(rawIDs))
+	seenUUID := make(map[string]struct{ id, label string })
+	seenSteamID := make(map[string]struct{ id, label string })
+
+	if hasCurrentSteam && activeSteamID != "" {
+		seenSteamID[activeSteamID] = struct{ id, label string }{id: CurrentSteamAccountID, label: "Steam"}
+	}
+
+	for _, id := range rawIDs {
+		if seenID[id] {
+			continue
+		}
+		seenID[id] = true
+
+		if id == CurrentSteamAccountID {
+			if runningMatchCurrentSteamID != "" {
+				skipped = append(skipped, LaunchSkipped{
+					ID:        CurrentSteamAccountID,
+					Label:     "Steam",
+					Reason:    "running_same_steam",
+					KeptID:    runningMatchCurrentSteamID,
+					KeptLabel: runningMatchCurrentSteamLabel,
+				})
+				continue
+			}
+			kept = append(kept, id)
+			continue
+		}
+
+		acc, ok := accByID[id]
+		if !ok {
+			kept = append(kept, id)
+			continue
+		}
+
+		if activeSteamID != "" && AccountMatchesSteamID(acc, activeSteamID) {
+			if hasCurrentSteam {
+				win.Logf("[launch] 自动去重：跳过与当前本机 Steam 相同的账号 %s，保留原生 Steam 启动", acc.Label)
+				skipped = append(skipped, LaunchSkipped{
+					ID:        acc.ID,
+					Label:     acc.Label,
+					Reason:    "same_as_current_steam",
+					KeptID:    CurrentSteamAccountID,
+					KeptLabel: "Steam",
+				})
+				continue
+			}
+			if runningSteamCurrent {
+				skipped = append(skipped, LaunchSkipped{
+					ID:        acc.ID,
+					Label:     acc.Label,
+					Reason:    "running_current_steam",
+					KeptID:    CurrentSteamAccountID,
+					KeptLabel: "Steam",
+				})
+				continue
+			}
+		}
+
+		if uid := strings.TrimSpace(acc.TgcUUID); uid != "" {
+			if prev, dup := seenUUID[uid]; dup {
+				win.Logf("[launch] 自动去重：跳过与 %s 相同游戏 UUID 的账号 %s", prev.label, acc.Label)
+				skipped = append(skipped, LaunchSkipped{
+					ID:        acc.ID,
+					Label:     acc.Label,
+					Reason:    "same_account",
+					KeptID:    prev.id,
+					KeptLabel: prev.label,
+				})
+				continue
+			}
+			seenUUID[uid] = struct{ id, label string }{id: acc.ID, label: acc.Label}
+		}
+
+		dupSteam := false
+		for _, b := range acc.Bindings {
+			if b.Channel != auth.ChannelSteam || strings.TrimSpace(b.PlayerID) == "" {
+				continue
+			}
+			sid := strings.TrimSpace(b.PlayerID)
+			if prev, exists := seenSteamID[sid]; exists {
+				win.Logf("[launch] 自动去重：跳过与 %s 相同 SteamID 的账号 %s", prev.label, acc.Label)
+				skipped = append(skipped, LaunchSkipped{
+					ID:        acc.ID,
+					Label:     acc.Label,
+					Reason:    "same_account",
+					KeptID:    prev.id,
+					KeptLabel: prev.label,
+				})
+				dupSteam = true
+				break
+			}
+		}
+		if dupSteam {
+			continue
+		}
+		for _, b := range acc.Bindings {
+			if b.Channel == auth.ChannelSteam && strings.TrimSpace(b.PlayerID) != "" {
+				seenSteamID[strings.TrimSpace(b.PlayerID)] = struct{ id, label string }{id: acc.ID, label: acc.Label}
+			}
+		}
+		kept = append(kept, id)
+	}
+
+	if len(kept) == 0 && len(skipped) > 0 {
+		sk := skipped[0]
+		switch sk.Reason {
+		case "running_current_steam":
+			return nil, skipped, fmt.Errorf("账号「%s」与正在运行的当前 Steam 客户端为同一账号，已阻止重复启动以防顶号", sk.Label)
+		case "running_same_steam":
+			return nil, skipped, fmt.Errorf("当前 Steam 客户端登录的账号与正在运行的「%s」为同一账号，已阻止重复启动以防顶号", sk.KeptLabel)
+		}
+	}
+	return kept, skipped, nil
 }
 
 func (s *Service) acquireWithFailover(ctx context.Context, acc *Account, cands []auth.Channel, interactiveFallback bool) (*auth.Credential, auth.Channel, error) {
 	var errs []string
 	for i, ch := range cands {
-		if ch == auth.ChannelSteam {
-			continue
-		}
 		cred, err := s.acquireChannel(ctx, acc.ID, ch, true, true, 12)
 		if err == nil {
 			if i > 0 {
@@ -368,13 +517,13 @@ func candidateChannels(acc Account, autoFailover bool) []auth.Channel {
 }
 
 func (s *Service) buildBaseSpec(id, label string, cfg Config, mirrorRoot string, ch auth.Channel, steamFree, skipHook bool, proxy string, env map[string]string, acc *Account) *runtime.LaunchSpec {
-	qMode := cfg.DefaultQualityMode
+	qMode := runtime.NormalizeQualityMode(cfg.DefaultQualityMode)
 	qFps := cfg.DefaultQualityFps
 	dMode := cfg.DefaultDisplayMode
 	autoEnt := cfg.AutoEnter
 	if acc != nil {
 		if acc.QualityMode != "" {
-			qMode = acc.QualityMode
+			qMode = runtime.NormalizeQualityMode(acc.QualityMode)
 		}
 		if acc.QualityFps > 0 {
 			qFps = acc.QualityFps
@@ -405,6 +554,8 @@ func (s *Service) buildBaseSpec(id, label string, cfg Config, mirrorRoot string,
 		ProxyURL:    proxy,
 		Env:         env,
 		MaskTitle:   cfg.MaskTitles,
+		Locale:      cfg.Locale,
+		SteamLang:   cfg.SteamGameLang,
 	}
 }
 

@@ -26,7 +26,11 @@ type Hooks struct {
 	UpdateAccount     func(id string, raw json.RawMessage) (any, error)
 	ReorderAccounts   func(ids []string) (any, error)
 	DeleteAccount     func(id string) error
-	LoginAccount      func(ctx context.Context, id, channel string, silent bool) error
+	LoginAccount       func(ctx context.Context, id, channel string, silent bool) error
+	AuthCapabilities   func() any
+	StartProtocolAuth  func(ctx context.Context, raw json.RawMessage) (any, error)
+	PollProtocolAuth   func(ctx context.Context, sessionID string) (any, error)
+	CancelProtocolAuth func(sessionID string)
 	ListInstances     func() any
 	Launch            func(ctx context.Context, raw json.RawMessage) (any, error)
 	StopInstance      func(ctx context.Context, id string) error
@@ -60,6 +64,10 @@ type Hooks struct {
 	AcceptAgreement        func() (any, error)
 	QuitApp                func()
 	FocusWindow            func()
+	WindowDrag             func()
+	WindowResize           func(edge string)
+	WindowControl          func(action string) error
+	WindowIsZoomed         func() bool
 	CtlPing                func() int
 	ReleaseCheck           func(sinceBuild int) (any, error)
 	ReleaseAnnouncements   func(since int) (any, error)
@@ -103,6 +111,11 @@ func NewHandler(hooks Hooks) http.Handler {
 	mux.HandleFunc("DELETE /api/accounts/{id}", handleDeleteAccount(hooks))
 	mux.HandleFunc("POST /api/accounts/{id}/login", handleLoginAccount(hooks))
 
+	mux.HandleFunc("GET /api/auth/capabilities", handleAuthCapabilities(hooks))
+	mux.HandleFunc("POST /api/auth/protocol/start", handleProtocolAuthStart(hooks))
+	mux.HandleFunc("GET /api/auth/protocol/poll", handleProtocolAuthPoll(hooks))
+	mux.HandleFunc("POST /api/auth/protocol/cancel", handleProtocolAuthCancel(hooks))
+
 	mux.HandleFunc("GET /api/instances", handleListInstances(hooks))
 	mux.HandleFunc("POST /api/launch", handleLaunch(hooks))
 	mux.HandleFunc("POST /api/instances/{id}/stop", handleStopInstance(hooks))
@@ -137,6 +150,11 @@ func NewHandler(hooks Hooks) http.Handler {
 	mux.HandleFunc("POST /api/shortcuts/account", handleCreateAccountShortcut(hooks))
 	mux.HandleFunc("POST /api/shortcuts/group", handleCreateGroupShortcut(hooks))
 	mux.HandleFunc("POST /api/shortcuts/launcher", handleCreateLauncherShortcut(hooks))
+
+	mux.HandleFunc("POST /api/window/drag", handleWindowDrag(hooks))
+	mux.HandleFunc("POST /api/window/resize", handleWindowResize(hooks))
+	mux.HandleFunc("POST /api/window/control", handleWindowControl(hooks))
+	mux.HandleFunc("GET /api/window/state", handleWindowState(hooks))
 
 	mux.HandleFunc("POST /api/agreement/accept", handleAcceptAgreement(hooks))
 	mux.HandleFunc("POST /api/app/quit", handleQuitApp(hooks))

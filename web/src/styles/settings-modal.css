@@ -1,7 +1,7 @@
 /* @summary 1:1 复刻国服 SettingsPanel 毛玻璃居中弹层与卡片控件样式 */
 .mask {
   position: fixed;
-  inset: 0;
+  inset: 36px 0 0 0;
   z-index: 60;
   display: grid;
   place-items: center;
@@ -21,7 +21,7 @@
   --line2: rgba(255, 255, 255, 0.14);
   width: 720px;
   max-width: calc(100vw - 32px);
-  height: min(610px, calc(100vh - 48px));
+  height: min(610px, calc(100vh - 80px));
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -35,7 +35,7 @@
 .modal.compact {
   width: 460px;
   height: auto;
-  max-height: calc(100vh - 48px);
+  max-height: calc(100vh - 68px);
 }
 
 .mhead {
@@ -46,6 +46,9 @@
   justify-content: space-between;
   padding: 0 16px 0 22px;
   border-bottom: 1px solid var(--line);
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
 }
 .mhead-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .mhead-title b { font-size: 15.5px; font-weight: 600; letter-spacing: 0.01em; }

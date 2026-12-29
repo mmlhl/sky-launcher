@@ -27,6 +27,7 @@ import {
 import { useI18n } from "../i18n";
 import { useToast } from "../composables/useToast";
 import ToastHost from "../components/ToastHost.vue";
+import AppLogo from "../components/AppLogo.vue";
 import DockSlotCard from "./DockSlotCard.vue";
 import { DOCK_CHROME, DEFAULT_TARGET, isValidPresetId, solvePreset } from "./presetMath";
 
@@ -102,7 +103,7 @@ const isMaximized = ref(false);
 const saving = ref(false);
 const actionBusy = ref(false);
 const closing = ref(false);
-const windowRectDirty = ref(false);
+const layoutEdited = ref(false);
 const snapshots = ref<Record<string, string>>({});
 const baseline = ref<LayoutBaseline | null>(null);
 
@@ -166,7 +167,7 @@ const effectiveTopPx = computed(() => {
   if (topSlots.value.length === 0) return 0;
   if (topCollapsed.value) return DOCK_CHROME.stripHead;
   const raw = manualTop.value && topThickness.value > 0 ? topThickness.value : solved.value.top;
-  const maxTop = Math.max(120, Math.round(workspaceSize.value.h * 0.55));
+  const maxTop = Math.max(120, Math.round(workspaceSize.value.h * 0.48));
   return Math.max(110, Math.min(maxTop, Math.round(raw || 180)));
 });
 
@@ -174,7 +175,7 @@ const effectiveRightPx = computed(() => {
   if (rightSlots.value.length === 0) return 0;
   if (rightCollapsed.value) return 28;
   const raw = manualRight.value && rightThickness.value > 0 ? rightThickness.value : solved.value.right;
-  const maxRight = Math.max(180, Math.round(workspaceSize.value.w * 0.55));
+  const maxRight = Math.max(180, Math.round(workspaceSize.value.w * 0.48));
   return Math.max(160, Math.min(maxRight, Math.round(raw || 260)));
 });
 
@@ -192,29 +193,25 @@ function captureBaseline(): LayoutBaseline {
   };
 }
 
-function sameList(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i]);
-}
-
 const dirty = computed(() => {
   const base = baseline.value;
   if (!base) return false;
   return (
-    windowRectDirty.value ||
+    layoutEdited.value ||
     autoSwapFocus.value !== base.autoSwapFocus ||
     topCollapsed.value !== base.topCollapsed ||
     rightCollapsed.value !== base.rightCollapsed ||
     manualTop.value !== base.manualTop ||
     manualRight.value !== base.manualRight ||
     (manualTop.value && Math.round(topThickness.value) !== Math.round(base.topThickness)) ||
-    (manualRight.value && Math.round(rightThickness.value) !== Math.round(base.rightThickness)) ||
-    !sameList(primaryKeys.value, base.primaryKeys) ||
-    !sameList(slotOrder.value, base.slotOrder)
+    (manualRight.value && Math.round(rightThickness.value) !== Math.round(base.rightThickness))
   );
 });
 
 function isPrimary(key: string): boolean {
-  if (primaryKeys.value.length > 0) return primaryKeys.value[0] === key;
+  if (preset.value === "dual") {
+    return centerSlots.value.some((s) => s.account_id === key);
+  }
   return centerSlots.value[0]?.account_id === key;
 }
 
@@ -232,9 +229,14 @@ function snapshotUrl(slot: DockSlotInfo): string {
   return raw.startsWith("data:") ? raw : `data:image/jpeg;base64,${raw}`;
 }
 
-function promotePrimary(key: string) {
+let promoteResyncTimer: number | undefined;
+
+function promotePrimary(key: string, markEdited = editMode.value) {
   if (!key) return;
-  const currentMain = primaryKeys.value[0] || centerSlots.value[0]?.account_id;
+  if (markEdited) {
+    layoutEdited.value = true;
+  }
+  const currentMain = centerSlots.value[0]?.account_id;
   if (currentMain && currentMain !== key && slotOrder.value.length > 0) {
     const nextOrder = [...slotOrder.value];
     const idxNew = nextOrder.indexOf(key);
@@ -244,8 +246,20 @@ function promotePrimary(key: string) {
       slotOrder.value = nextOrder;
     }
   }
-  primaryKeys.value = [key, ...primaryKeys.value.filter((k) => k !== key)];
-  scheduleSyncSlots();
+  if (preset.value === "dual") {
+    const keepSecond = centerSlots.value.map((s) => s.account_id).filter((k) => k !== key);
+    primaryKeys.value = [key, ...keepSecond].slice(0, 2);
+  } else {
+    primaryKeys.value = [key];
+  }
+  void nextTick(() => {
+    scheduleSyncSlots();
+    if (promoteResyncTimer) clearTimeout(promoteResyncTimer);
+    promoteResyncTimer = window.setTimeout(() => {
+      promoteResyncTimer = undefined;
+      scheduleSyncSlots();
+    }, 90);
+  });
 }
 
 function onSlotHeaderClick(slot: DockSlotInfo) {
@@ -255,7 +269,7 @@ function onSlotHeaderClick(slot: DockSlotInfo) {
   }
   window.__dockFocusSlot?.(slot.pid || 0, slot.key || slot.account_id);
   if (autoSwapFocus.value && !isPrimary(slot.account_id)) {
-    promotePrimary(slot.account_id);
+    promotePrimary(slot.account_id, false);
   }
 }
 
@@ -284,12 +298,12 @@ function resetLayout() {
   manualRight.value = base.manualRight;
   topCollapsed.value = base.topCollapsed;
   rightCollapsed.value = base.rightCollapsed;
-  windowRectDirty.value = false;
+  layoutEdited.value = false;
   scheduleSyncSlots();
   toast.info(t("dock.resetOk"));
 }
 
-function applySavedLayout(raw?: string) {
+function applySavedLayout(raw?: string, statePreset?: string, statePrimaryKeys?: string[]) {
   manualTop.value = false;
   manualRight.value = false;
   topThickness.value = 0;
@@ -299,19 +313,27 @@ function applySavedLayout(raw?: string) {
   if (!raw) return;
   try {
     const parsed = JSON.parse(raw) as DockSavedLayout;
-    if (parsed.preset) preset.value = parsed.preset;
-    if (typeof parsed.top === "number" && parsed.top > 0) {
-      topThickness.value = parsed.top;
-      manualTop.value = true;
+    const presetOverriddenByGroup =
+      Boolean(statePreset && statePreset !== "custom" && parsed.preset && parsed.preset !== statePreset);
+    if (parsed.preset && (!statePreset || statePreset === "custom")) {
+      preset.value = parsed.preset;
     }
-    if (typeof parsed.right === "number" && parsed.right > 0) {
-      rightThickness.value = parsed.right;
-      manualRight.value = true;
+    if (!presetOverriddenByGroup) {
+      if (typeof parsed.top === "number" && parsed.top > 0) {
+        topThickness.value = parsed.top;
+        manualTop.value = true;
+      }
+      if (typeof parsed.right === "number" && parsed.right > 0) {
+        rightThickness.value = parsed.right;
+        manualRight.value = true;
+      }
+      if (typeof parsed.top_collapsed === "boolean") topCollapsed.value = parsed.top_collapsed;
+      if (typeof parsed.right_collapsed === "boolean") rightCollapsed.value = parsed.right_collapsed;
     }
-    if (typeof parsed.top_collapsed === "boolean") topCollapsed.value = parsed.top_collapsed;
-    if (typeof parsed.right_collapsed === "boolean") rightCollapsed.value = parsed.right_collapsed;
     if (Array.isArray(parsed.order) && parsed.order.length > 0) slotOrder.value = parsed.order;
-    if (Array.isArray(parsed.primary_keys) && parsed.primary_keys.length > 0) primaryKeys.value = parsed.primary_keys;
+    if ((!statePrimaryKeys || statePrimaryKeys.length === 0) && Array.isArray(parsed.primary_keys) && parsed.primary_keys.length > 0) {
+      primaryKeys.value = preset.value === "dual" ? parsed.primary_keys.slice(0, 2) : parsed.primary_keys.slice(0, 1);
+    }
   } catch {}
 }
 
@@ -321,9 +343,11 @@ async function loadState() {
     dockState.value = data;
     preset.value = data.preset || "auto";
     autoSwapFocus.value = Boolean(data.auto_swap_focus);
-    primaryKeys.value = [...(data.primary_keys || [])];
+    const rawPrimary = [...(data.primary_keys || [])];
+    primaryKeys.value = preset.value === "dual" ? rawPrimary.slice(0, 2) : rawPrimary.slice(0, 1);
     slotOrder.value = (data.slots || []).map((s) => s.account_id);
-    applySavedLayout(data.layout_json);
+    applySavedLayout(data.layout_json, data.preset, rawPrimary);
+    layoutEdited.value = false;
     baseline.value = captureBaseline();
     await nextTick();
     scheduleSyncSlots();
@@ -376,7 +400,7 @@ async function saveLayout() {
       layout_json: JSON.stringify(payloadObj),
       ...rectPayload
     });
-    windowRectDirty.value = false;
+    layoutEdited.value = false;
     baseline.value = captureBaseline();
     toast.success(t("dock.savedOk"));
   } catch (err) {
@@ -480,7 +504,7 @@ function minimizeDock() {
 
 function toggleMaximizeDock() {
   isMaximized.value = !isMaximized.value;
-  windowRectDirty.value = true;
+  layoutEdited.value = true;
   if (typeof window.__dockMaximize === "function") {
     window.__dockMaximize();
   } else {
@@ -514,7 +538,10 @@ async function closeDock() {
   window.__dockClose?.();
 }
 
-function startWindowResize(edge: string) {
+function startWindowResize(edge: string, e: MouseEvent) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  window.getSelection()?.removeAllRanges();
   setMergeMenu(false);
   window.__dockStartResize?.(edge);
 }
@@ -523,6 +550,8 @@ function onTopbarDown(e: MouseEvent) {
   if (e.button !== 0) return;
   const target = e.target as HTMLElement | null;
   if (target?.closest(".no-drag, button, input, select, .merge-dropdown")) return;
+  e.preventDefault();
+  window.getSelection()?.removeAllRanges();
   setMergeMenu(false);
   window.__dockStartDrag?.();
 }
@@ -530,6 +559,8 @@ function onTopbarDown(e: MouseEvent) {
 function onTopbarDblClick(e: MouseEvent) {
   const target = e.target as HTMLElement | null;
   if (target?.closest(".no-drag, button, input, select, .merge-dropdown")) return;
+  e.preventDefault();
+  window.getSelection()?.removeAllRanges();
   toggleMaximizeDock();
 }
 
@@ -558,12 +589,13 @@ function startSplitterDrag(axis: "top" | "right", ev: MouseEvent) {
   window.__dockSetMotion?.(true);
 
   const onMove = (me: MouseEvent) => {
+    layoutEdited.value = true;
     if (axis === "top") {
-      const maxTop = Math.max(120, Math.round(workspaceSize.value.h * 0.55));
+      const maxTop = Math.max(120, Math.round(workspaceSize.value.h * 0.48));
       topThickness.value = Math.max(110, Math.min(maxTop, startSize + (me.clientY - startCoord)));
       manualTop.value = true;
     } else {
-      const maxRight = Math.max(180, Math.round(workspaceSize.value.w * 0.55));
+      const maxRight = Math.max(180, Math.round(workspaceSize.value.w * 0.48));
       rightThickness.value = Math.max(160, Math.min(maxRight, startSize - (me.clientX - startCoord)));
       manualRight.value = true;
     }
@@ -628,7 +660,8 @@ function stateSig(data: DockState): string {
   const peersSig = (data.other_docks || [])
     .map((p) => `${p.dock_id}:${p.name}:${p.count}`)
     .join("|");
-  return `${data.name || ""};${Boolean(data.is_origin)};${slotsSig};${peersSig}`;
+  const primarySig = (data.primary_keys || []).join(",");
+  return `${data.name || ""};${Boolean(data.is_origin)};${data.merge_hint || ""};${primarySig};${slotsSig};${peersSig}`;
 }
 
 async function pollLiveSlots() {
@@ -643,14 +676,44 @@ async function pollLiveSlots() {
       return;
     }
     if (stateSig(dockState.value) !== stateSig(data)) {
+      const prevSet = new Set(slotOrder.value);
       const nextIds = new Set((data.slots || []).map((s) => s.account_id));
-      const keptOrder = slotOrder.value.filter((id) => nextIds.has(id));
-      for (const s of data.slots || []) {
-        if (!keptOrder.includes(s.account_id)) keptOrder.push(s.account_id);
+      const addedIds = (data.slots || [])
+        .map((s) => s.account_id)
+        .filter((id) => !prevSet.has(id));
+      let keptOrder = slotOrder.value.filter((id) => nextIds.has(id));
+      let nextPrimary = primaryKeys.value.filter((id) => nextIds.has(id));
+
+      if (addedIds.length > 0) {
+        if (data.merge_hint === "center") {
+          const hintPrimary = data.primary_keys?.[0];
+          const target = hintPrimary && nextIds.has(hintPrimary) ? hintPrimary : addedIds[0];
+          if (target) {
+            nextPrimary =
+              preset.value === "dual"
+                ? [target, ...nextPrimary.filter((k) => k !== target)].slice(0, 2)
+                : [target];
+          }
+          keptOrder = [...addedIds, ...keptOrder];
+        } else if (data.merge_hint === "top") {
+          if (nextPrimary.length > 0) {
+            const pSet = new Set(nextPrimary);
+            const prims = keptOrder.filter((id) => pSet.has(id));
+            const rest = keptOrder.filter((id) => !pSet.has(id));
+            keptOrder = [...prims, ...addedIds, ...rest];
+          } else if (keptOrder.length > 0) {
+            keptOrder = [keptOrder[0], ...addedIds, ...keptOrder.slice(1)];
+          } else {
+            keptOrder = [...addedIds];
+          }
+        } else {
+          keptOrder = [...keptOrder, ...addedIds];
+        }
       }
+
       const wasDirty = dirty.value;
       slotOrder.value = keptOrder;
-      primaryKeys.value = primaryKeys.value.filter((id) => nextIds.has(id));
+      primaryKeys.value = nextPrimary;
       dockState.value = {
         ...dockState.value,
         slots: data.slots,
@@ -664,7 +727,7 @@ async function pollLiveSlots() {
         baseline.value = {
           ...baseline.value,
           slotOrder: [...keptOrder],
-          primaryKeys: [...primaryKeys.value]
+          primaryKeys: [...nextPrimary]
         };
       }
       await nextTick();
@@ -714,7 +777,7 @@ onMounted(() => {
     }
   };
   window.__dockOnDragEnd = () => {
-    windowRectDirty.value = true;
+    layoutEdited.value = true;
     if (!inMotion.value) return;
     inMotion.value = false;
     scheduleSyncSlots();
@@ -730,7 +793,7 @@ onMounted(() => {
     if (!byUser || !autoSwapFocus.value) return;
     const hit = orderedSlots.value.find((s) => s.pid === pid);
     if (hit && !isPrimary(hit.account_id)) {
-      promotePrimary(hit.account_id);
+      promotePrimary(hit.account_id, false);
     }
   };
 
@@ -748,6 +811,7 @@ onMounted(() => {
 onUnmounted(() => {
   splitCleanup?.();
   if (motionClearTimer) clearTimeout(motionClearTimer);
+  if (promoteResyncTimer) clearTimeout(promoteResyncTimer);
   if (syncRaf) cancelAnimationFrame(syncRaf);
   if (pollTimer) clearInterval(pollTimer);
   resizeObs?.disconnect();
@@ -771,12 +835,13 @@ onUnmounted(() => {
       :key="edge"
       class="edge-handle"
       :class="`edge-${edge}`"
-      @mousedown.stop="startWindowResize(edge)"
+      @mousedown.stop="startWindowResize(edge, $event)"
     />
 
     <!-- 32px 暗色可拖动顶栏 -->
     <header class="dock-topbar" @mousedown="onTopbarDown" @dblclick="onTopbarDblClick">
       <div class="tb-left">
+        <AppLogo :size="16" variant="badge" />
         <span class="tb-status-dot" :class="{ live: orderedSlots.length > 0 }" />
         <span
           v-if="dockState"
@@ -791,58 +856,58 @@ onUnmounted(() => {
       </div>
 
       <div class="tb-actions no-drag">
-        <template v-if="editMode">
-          <div v-if="peerDocks.length > 0" class="merge-wrap">
-            <button
-              type="button"
-              class="tb-pill"
-              :class="{ on: mergeMenuOpen }"
-              :disabled="actionBusy"
-              @click="setMergeMenu(!mergeMenuOpen)"
-            >
-              <ArrowDownLeft :size="12" />
-              <span>{{ t("dock.mergeInto") }}</span>
-              <ChevronDown :size="11" />
-            </button>
+        <div v-if="peerDocks.length > 0 && (editMode || !dockState?.is_origin)" class="merge-wrap">
+          <button
+            type="button"
+            class="tb-pill"
+            :class="{ on: mergeMenuOpen }"
+            :disabled="actionBusy"
+            @click="setMergeMenu(!mergeMenuOpen)"
+          >
+            <ArrowDownLeft :size="12" />
+            <span>{{ t("dock.mergeInto") }}</span>
+            <ChevronDown :size="11" />
+          </button>
 
-            <div v-if="mergeMenuOpen" class="merge-dropdown">
-              <div v-for="peer in peerDocks" :key="peer.dock_id" class="merge-peer-row">
-                <div class="merge-peer-info">
-                  <span class="merge-peer-name ellipsis">{{ peer.name }}</span>
-                  <span class="merge-peer-count mono">{{ t("dock.slotCount", { n: peer.count }) }}</span>
-                </div>
-                <div class="merge-zone-btns">
-                  <button
-                    type="button"
-                    class="merge-zone-btn"
-                    @click="mergeIntoPeer(peer.dock_id, 'center')"
-                  >
-                    {{ t("dock.mergeZoneMain") }}
-                  </button>
-                  <button
-                    type="button"
-                    class="merge-zone-btn"
-                    @click="mergeIntoPeer(peer.dock_id, 'top')"
-                  >
-                    {{ t("dock.mergeZoneTop") }}
-                  </button>
-                  <button
-                    type="button"
-                    class="merge-zone-btn"
-                    @click="mergeIntoPeer(peer.dock_id, 'right')"
-                  >
-                    {{ t("dock.mergeZoneRight") }}
-                  </button>
-                </div>
+          <div v-if="mergeMenuOpen" class="merge-dropdown">
+            <div v-for="peer in peerDocks" :key="peer.dock_id" class="merge-peer-row">
+              <div class="merge-peer-info">
+                <span class="merge-peer-name ellipsis">{{ peer.name }}</span>
+                <span class="merge-peer-count mono">{{ t("dock.slotCount", { n: peer.count }) }}</span>
+              </div>
+              <div class="merge-zone-btns">
+                <button
+                  type="button"
+                  class="merge-zone-btn"
+                  @click="mergeIntoPeer(peer.dock_id, 'center')"
+                >
+                  {{ t("dock.mergeZoneMain") }}
+                </button>
+                <button
+                  type="button"
+                  class="merge-zone-btn"
+                  @click="mergeIntoPeer(peer.dock_id, 'top')"
+                >
+                  {{ t("dock.mergeZoneTop") }}
+                </button>
+                <button
+                  type="button"
+                  class="merge-zone-btn"
+                  @click="mergeIntoPeer(peer.dock_id, 'right')"
+                >
+                  {{ t("dock.mergeZoneRight") }}
+                </button>
               </div>
             </div>
           </div>
+        </div>
 
+        <template v-if="editMode">
           <button
             type="button"
             class="tb-pill"
             :class="{ on: autoSwapFocus }"
-            @click="autoSwapFocus = !autoSwapFocus"
+            @click="autoSwapFocus = !autoSwapFocus; layoutEdited = true"
           >
             <Star :size="11" :fill="autoSwapFocus ? 'currentColor' : 'none'" />
             <span>{{ autoSwapFocus ? t("dock.autoSwapOn") : t("dock.autoSwapOff") }}</span>
@@ -927,7 +992,7 @@ onUnmounted(() => {
               type="button"
               class="zone-toggle"
               :title="topCollapsed ? t('dock.expand') : t('dock.collapse')"
-              @click="topCollapsed = !topCollapsed; scheduleSyncSlots()"
+              @click="topCollapsed = !topCollapsed; layoutEdited = true; scheduleSyncSlots()"
             >
               <ChevronDown v-if="topCollapsed" :size="13" />
               <ChevronUp v-else :size="13" />
@@ -939,17 +1004,18 @@ onUnmounted(() => {
             :style="{ gridTemplateColumns: `repeat(${topSlots.length}, minmax(0, 1fr))` }"
           >
             <DockSlotCard
-              v-for="slot in topSlots"
+              v-for="(slot, i) in topSlots"
               :key="slot.account_id"
               :slot="slot"
               :index="slotNumber(slot.account_id)"
               zone="top"
+              :zone-badge="t('dock.zoneAuxLabel', { n: i + 1 })"
               :edit-mode="editMode"
               :primary="isPrimary(slot.account_id)"
-              :can-promote="editMode || autoSwapFocus"
+              :can-promote="preset !== 'grid'"
               :can-detach="orderedSlots.length > 1"
               :busy="actionBusy"
-              :show-snapshot="inMotion && Boolean(snapshotUrl(slot))"
+              :show-snapshot="(inMotion || mergeMenuOpen) && Boolean(snapshotUrl(slot))"
               :snapshot-src="snapshotUrl(slot)"
               @focus="onSlotHeaderClick"
               @promote="promotePrimary"
@@ -972,17 +1038,18 @@ onUnmounted(() => {
             :style="{ gridTemplateColumns: `repeat(${solved.centerCols}, minmax(0, 1fr))` }"
           >
             <DockSlotCard
-              v-for="slot in centerSlots"
+              v-for="(slot, i) in centerSlots"
               :key="slot.account_id"
               :slot="slot"
               :index="slotNumber(slot.account_id)"
               zone="center"
+              :zone-badge="centerSlots.length > 1 ? `${t('dock.zoneMainLabel')} ${i + 1}` : t('dock.zoneMainLabel')"
               :edit-mode="editMode"
               :primary="isPrimary(slot.account_id)"
-              :can-promote="editMode || autoSwapFocus"
+              :can-promote="preset !== 'grid'"
               :can-detach="orderedSlots.length > 1"
               :busy="actionBusy"
-              :show-snapshot="inMotion && Boolean(snapshotUrl(slot))"
+              :show-snapshot="(inMotion || mergeMenuOpen) && Boolean(snapshotUrl(slot))"
               :snapshot-src="snapshotUrl(slot)"
               @focus="onSlotHeaderClick"
               @promote="promotePrimary"
@@ -1007,8 +1074,8 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="zone-right-rail"
-                :title="t('dock.expand')"
-                @click="rightCollapsed = false; scheduleSyncSlots()"
+                :title="`${t('dock.expand')} ${t('dock.rightZone')} (${rightSlots.length})`"
+                @click="rightCollapsed = false; layoutEdited = true; scheduleSyncSlots()"
               >
                 <ChevronLeft :size="14" />
                 <span>{{ rightSlots.length }}</span>
@@ -1021,24 +1088,25 @@ onUnmounted(() => {
                   type="button"
                   class="zone-toggle"
                   :title="t('dock.collapse')"
-                  @click="rightCollapsed = true; scheduleSyncSlots()"
+                  @click="rightCollapsed = true; layoutEdited = true; scheduleSyncSlots()"
                 >
                   <ChevronRight :size="13" />
                 </button>
               </div>
               <div class="zone-right-stack">
                 <DockSlotCard
-                  v-for="slot in rightSlots"
+                  v-for="(slot, i) in rightSlots"
                   :key="slot.account_id"
                   :slot="slot"
                   :index="slotNumber(slot.account_id)"
                   zone="right"
+                  :zone-badge="t('dock.zoneAuxLabel', { n: topSlots.length + i + 1 })"
                   :edit-mode="editMode"
                   :primary="isPrimary(slot.account_id)"
-                  :can-promote="editMode || autoSwapFocus"
+                  :can-promote="preset !== 'grid'"
                   :can-detach="orderedSlots.length > 1"
                   :busy="actionBusy"
-                  :show-snapshot="inMotion && Boolean(snapshotUrl(slot))"
+                  :show-snapshot="(inMotion || mergeMenuOpen) && Boolean(snapshotUrl(slot))"
                   :snapshot-src="snapshotUrl(slot)"
                   @focus="onSlotHeaderClick"
                   @promote="promotePrimary"
@@ -1090,6 +1158,9 @@ onUnmounted(() => {
   padding: 0 2px 0 10px;
   background: #141418;
   border-bottom: 1px solid var(--line);
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
 }
 
 .tb-left {
@@ -1353,6 +1424,7 @@ onUnmounted(() => {
 }
 
 .dock-split-h {
+  position: relative;
   flex: none;
   height: 5px;
   cursor: row-resize;
@@ -1361,6 +1433,7 @@ onUnmounted(() => {
   border-bottom: 1px solid var(--line);
 }
 .dock-split-v {
+  position: relative;
   flex: none;
   width: 5px;
   cursor: col-resize;
@@ -1368,9 +1441,41 @@ onUnmounted(() => {
   border-left: 1px solid var(--line);
   border-right: 1px solid var(--line);
 }
+.dock-split-h::after,
+.dock-split-v::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  transition: background-color 0.14s ease, width 0.14s ease, height 0.14s ease;
+  pointer-events: none;
+}
+.dock-split-h::after {
+  width: 32px;
+  height: 2px;
+}
+.dock-split-v::after {
+  width: 2px;
+  height: 32px;
+}
+.dock-root.editing .dock-split-h::after,
+.dock-root.editing .dock-split-v::after {
+  background: rgba(216, 180, 124, 0.72);
+}
 .dock-split-h:hover,
 .dock-split-v:hover {
   background: color-mix(in srgb, var(--acc) 45%, transparent);
+}
+.dock-split-h:hover::after {
+  width: 44px;
+  background: var(--acc);
+}
+.dock-split-v:hover::after {
+  height: 44px;
+  background: var(--acc);
 }
 
 .zone-mid {

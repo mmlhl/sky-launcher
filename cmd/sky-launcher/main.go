@@ -265,6 +265,18 @@ func buildUIHandler(svc *core.Service, tun tunnel.Provider, onAgreementAccepted 
 		MergeAccounts:     func(target, source string) (any, error) { return svc.MergeAccounts(target, source) },
 		DeleteAccount:     svc.DeleteAccount,
 		LoginAccount:      svc.LoginAccount,
+		AuthCapabilities:  func() any { return svc.AuthCapabilities() },
+		StartProtocolAuth: func(c context.Context, raw json.RawMessage) (any, error) {
+			var req core.ProtocolAuthStartRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+			return svc.StartProtocolAuth(c, req)
+		},
+		PollProtocolAuth: func(c context.Context, sessionID string) (any, error) {
+			return svc.PollProtocolAuth(c, sessionID)
+		},
+		CancelProtocolAuth: svc.CancelProtocolAuth,
 		ListInstances: func() any { return svc.ListInstances() },
 		StopInstance:  svc.StopInstance,
 		PickFolder:    svc.PickFolder,
@@ -356,7 +368,11 @@ func buildUIHandler(svc *core.Service, tun tunnel.Provider, onAgreementAccepted 
 				_ = win.FocusWindowByTitle(windowTitle)
 			}
 		},
-		CtlPing: os.Getpid,
+		WindowDrag:     win.StartMainWindowDrag,
+		WindowResize:   win.StartMainWindowResize,
+		WindowControl:  win.ControlMainWindow,
+		WindowIsZoomed: win.MainWindowIsZoomed,
+		CtlPing:        os.Getpid,
 		ReleaseCheck: func(sinceBuild int) (any, error) {
 			return svc.ReleaseCheck(sinceBuild)
 		},

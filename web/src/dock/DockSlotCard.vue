@@ -3,11 +3,13 @@
 import { ArrowUpRight, Star, X } from "lucide-vue-next";
 import type { DockSlotInfo } from "../api/client";
 import { useI18n } from "../i18n";
+import ChannelIcon from "../components/ChannelIcon.vue";
 
-const props = defineProps<{
+defineProps<{
   slot: DockSlotInfo;
   index: number;
   zone: "top" | "center" | "right";
+  zoneBadge?: string;
   editMode: boolean;
   primary: boolean;
   canPromote: boolean;
@@ -30,17 +32,18 @@ const { t } = useI18n();
 <template>
   <div class="slot-card" :class="{ editing: editMode, primary }">
     <div class="slot-head" @mousedown.prevent @click="emit('focus', slot)">
+      <ChannelIcon v-if="slot.channel" :channel="slot.channel" :size="12" class="slot-ch-ico" />
       <span class="slot-name ellipsis">
-        <template v-if="editMode">#{{ index + 1 }} · </template>{{ slot.label }}
+        <template v-if="editMode">{{ zoneBadge || `#${index + 1}` }} · </template>{{ slot.label }}
       </span>
       <div class="slot-actions" @mousedown.stop.prevent @click.stop>
         <button
-          v-if="editMode || primary"
+          v-if="primary || canPromote"
           type="button"
           class="slot-ico slot-star"
           :class="{ on: primary, clickable: canPromote && !primary }"
-          :title="t('dock.makePrimary')"
-          @click="canPromote && emit('promote', slot.account_id)"
+          :title="primary ? t('dock.currentPrimary') : t('dock.makePrimary')"
+          @click="canPromote && !primary && emit('promote', slot.account_id)"
         >
           <Star :size="11" :fill="primary ? 'currentColor' : 'none'" />
         </button>
@@ -124,6 +127,10 @@ const { t } = useI18n();
   line-height: 1;
 }
 
+.slot-ch-ico {
+  color: var(--dim);
+}
+
 .slot-actions {
   flex: none;
   display: flex;
@@ -149,10 +156,16 @@ const { t } = useI18n();
   cursor: default;
 }
 
+.slot-star {
+  opacity: 0.45;
+}
 .slot-star.on {
+  opacity: 1;
   color: var(--acc);
+  cursor: default;
 }
 .slot-star:not(.on):hover {
+  opacity: 1;
   color: var(--acc);
   background: rgba(216, 180, 124, 0.12);
 }

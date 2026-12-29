@@ -118,11 +118,14 @@ type dockHostRuntime struct {
 	minimizedAt     time.Time
 	dragBusy        bool
 	inInternalZSync bool
-	slots           []dockAttachedSlot
-	byHwnd          map[uintptr]int
-	activeGame      uintptr
-	lastFocusedPID  uint32
-	lastWinX        int32
+	slots               []dockAttachedSlot
+	byHwnd              map[uintptr]int
+	activeGame          uintptr
+	lastFocusedPID      uint32
+	lastFocusNotifyPID  uint32
+	lastFocusNotifyAt   time.Time
+	rectVerifySeq       atomic.Uint64
+	lastWinX            int32
 	lastWinY        int32
 	lastWinW        int32
 	lastWinH        int32
@@ -179,6 +182,83 @@ func dockRectDrift(actual rect, target windowRect, tol int32) bool {
 		dockAbs32(actual.Top-target.top) > tol ||
 		dockAbs32((actual.Right-actual.Left)-(target.right-target.left)) > tol ||
 		dockAbs32((actual.Bottom-actual.Top)-(target.bottom-target.top)) > tol
+}
+
+func dockSizeDrift(actual rect, target windowRect, tol int32) bool {
+	return dockAbs32((actual.Right-actual.Left)-(target.right-target.left)) > tol ||
+		dockAbs32((actual.Bottom-actual.Top)-(target.bottom-target.top)) > tol
+}
+
+// dockApplyWindowRect 按目标尺寸智能决定是否携带 SWP_NOSENDCHANGING：
+// 仅小窗口（低于引擎 1024x720 下限）使用 SWP_NOSENDCHANGING 绕过引擎限制；
+// 大主区走标准 SetWindowPos，确保游戏收到完整 WM_WINDOWPOSCHANGING / WM_SIZE 并正确放大画布。
+func dockApplyWindowRect(hwnd uintptr, target windowRect, skipSize bool) {
+	gw := target.right - target.left
+	gh := target.bottom - target.top
+	if hwnd == 0 || gw <= 20 || gh <= 20 {
+		return
+	}
+	flags := uintptr(swpNoZOrder | swpNoActivate | swpAsyncWindowPos)
+	if skipSize {
+		flags |= swpNoSize
+	} else if int(gw) < EngineMinW || int(gh) < EngineMinH {
+		flags |= swpNoSendChanging
+	}
+	procSetWindowPos.Call(hwnd, 0,
+		dockInt32Param(target.left), dockInt32Param(target.top),
+		dockInt32Param(gw), dockInt32Param(gh), flags)
+}
+
+var (
+	dockFindMu       sync.Mutex
+	dockFindTarget   uint32
+	dockFindBestHWND uintptr
+	dockFindBestArea int64
+	dockFindEnumCb   = syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+		var wpid uint32
+		_, _, _ = procGetWindowThread.Call(hwnd, uintptr(unsafe.Pointer(&wpid)))
+		if wpid != dockFindTarget {
+			return 1
+		}
+		if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
+			return 1
+		}
+		ex, _, _ := procGetWindowLongPtr.Call(hwnd, gwlExStyle)
+		if ex&wsExToolWindow != 0 {
+			return 1
+		}
+		var rc rect
+		if ok, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc))); ok == 0 {
+			return 1
+		}
+		w := int64(rc.Right - rc.Left)
+		h := int64(rc.Bottom - rc.Top)
+		if w < 60 || h < 40 {
+			return 1
+		}
+		if area := w * h; area > dockFindBestArea {
+			dockFindBestArea = area
+			dockFindBestHWND = hwnd
+		}
+		return 1
+	})
+)
+
+// dockFindGameWindow 优先使用 FindLargestVisibleWindow，若窗口被缩成极小副窗（高 <= 150px）则放宽阈值回退查找。
+func dockFindGameWindow(pid uint32) uintptr {
+	if pid == 0 {
+		return 0
+	}
+	if h := FindLargestVisibleWindow(pid); h != 0 {
+		return h
+	}
+	dockFindMu.Lock()
+	defer dockFindMu.Unlock()
+	dockFindTarget = pid
+	dockFindBestHWND = 0
+	dockFindBestArea = 0
+	_, _, _ = procEnumWindows.Call(dockFindEnumCb, 0)
+	return dockFindBestHWND
 }
 
 func dockIsTopmost(hwnd uintptr) bool {
@@ -512,14 +592,14 @@ func (rt *dockHostRuntime) syncSlots(cssW, cssH float64, slots []WebDockSlot) {
 	scaleX := float64(winW) / cssW
 	scaleY := float64(winH) / cssH
 
-	moveFlags := uintptr(swpNoZOrder | swpNoActivate | swpNoSendChanging | swpAsyncWindowPos)
 	newSlots := make([]dockAttachedSlot, 0, len(slots))
 	newByHwnd := make(map[uintptr]int, len(slots))
+	resizedAny := false
 
 	for _, in := range slots {
 		gh := in.HWND
 		if gh == 0 || !dockWindowUsable(gh, in.PID) {
-			gh = FindLargestVisibleWindow(in.PID)
+			gh = dockFindGameWindow(in.PID)
 		}
 		if gh == 0 || !dockAlive(gh) {
 			continue
@@ -570,21 +650,19 @@ func (rt *dockHostRuntime) syncSlots(cssW, cssH float64, slots []WebDockSlot) {
 					}
 					gw := screenRc.right - screenRc.left
 					ghgt := screenRc.bottom - screenRc.top
-					needMove := wasParked || !hasPrev || !prev.visible || prev.screenRc != screenRc
+					cur, okG := getWindowRect(gh)
+					actualDrift := okG && dockRectDrift(cur, screenRc, 2)
+					actualSizeDrift := !okG || dockSizeDrift(cur, screenRc, 2)
+					needMove := wasParked || !hasPrev || !prev.visible || prev.screenRc != screenRc || actualDrift
 					if needMove {
-						flags := moveFlags
-						if !wasParked && hasPrev && prev.visible &&
+						samePrevSize := !wasParked && hasPrev && prev.visible &&
 							(prev.screenRc.right-prev.screenRc.left) == gw &&
-							(prev.screenRc.bottom-prev.screenRc.top) == ghgt {
-							flags |= swpNoSize
+							(prev.screenRc.bottom-prev.screenRc.top) == ghgt
+						skipSize := samePrevSize && !actualSizeDrift
+						if !skipSize {
+							resizedAny = true
 						}
-						procSetWindowPos.Call(gh, 0,
-							dockInt32Param(screenRc.left), dockInt32Param(screenRc.top),
-							dockInt32Param(gw), dockInt32Param(ghgt), flags)
-					} else if cur, okG := getWindowRect(gh); okG && dockRectDrift(cur, screenRc, 4) {
-						procSetWindowPos.Call(gh, 0,
-							dockInt32Param(screenRc.left), dockInt32Param(screenRc.top),
-							dockInt32Param(gw), dockInt32Param(ghgt), moveFlags)
+						dockApplyWindowRect(gh, screenRc, skipSize)
 					}
 				}
 				newByHwnd[gh] = len(newSlots)
@@ -618,15 +696,10 @@ func (rt *dockHostRuntime) syncSlots(cssW, cssH float64, slots []WebDockSlot) {
 			ghgt := target.bottom - target.top
 			needMove := wasParked || !hasPrev || prev.visible || prev.screenRc != target
 			if needMove {
-				flags := moveFlags
-				if !wasParked && hasPrev && !prev.visible &&
+				skipSize := !wasParked && hasPrev && !prev.visible &&
 					(prev.screenRc.right-prev.screenRc.left) == gw &&
-					(prev.screenRc.bottom-prev.screenRc.top) == ghgt {
-					flags |= swpNoSize
-				}
-				procSetWindowPos.Call(gh, 0,
-					dockInt32Param(target.left), dockInt32Param(target.top),
-					dockInt32Param(gw), dockInt32Param(ghgt), flags)
+					(prev.screenRc.bottom-prev.screenRc.top) == ghgt
+				dockApplyWindowRect(gh, target, skipSize)
 			}
 		}
 		newByHwnd[gh] = len(newSlots)
@@ -668,6 +741,43 @@ func (rt *dockHostRuntime) syncSlots(cssW, cssH float64, slots []WebDockSlot) {
 
 	if !cover && !minimized {
 		rt.syncZOrderLead(0, false)
+	}
+	if resizedAny && !minimized {
+		rt.scheduleRectVerify()
+	}
+}
+
+// scheduleRectVerify 在跨进程异步缩放后补检两次（90ms / 240ms），防止游戏在激活瞬间吞掉尺寸变更或弹回旧小窗尺寸。
+func (rt *dockHostRuntime) scheduleRectVerify() {
+	seq := rt.rectVerifySeq.Add(1)
+	go func() {
+		for _, wait := range []time.Duration{90 * time.Millisecond, 150 * time.Millisecond} {
+			time.Sleep(wait)
+			if rt.rectVerifySeq.Load() != seq {
+				return
+			}
+			rt.enforceVisibleSlotRects(2)
+		}
+	}()
+}
+
+// enforceVisibleSlotRects 校验所有可见槽位真实窗口矩形，偏离超过 tol 像素时立即补发贴合缩放。
+func (rt *dockHostRuntime) enforceVisibleSlotRects(tol int32) {
+	rt.mu.Lock()
+	if rt.hwnd == 0 || rt.minimized || rt.dragBusy || rt.coverMode || len(rt.slots) == 0 {
+		rt.mu.Unlock()
+		return
+	}
+	slots := append([]dockAttachedSlot(nil), rt.slots...)
+	rt.mu.Unlock()
+
+	for _, sl := range slots {
+		if !sl.visible || sl.hwnd == 0 || !dockAlive(sl.hwnd) {
+			continue
+		}
+		if cur, ok := getWindowRect(sl.hwnd); ok && dockRectDrift(cur, sl.screenRc, tol) {
+			dockApplyWindowRect(sl.hwnd, sl.screenRc, !dockSizeDrift(cur, sl.screenRc, tol))
+		}
 	}
 }
 
@@ -882,6 +992,8 @@ func (rt *dockHostRuntime) startZOrderWatch() {
 				if skip || len(vis) == 0 {
 					continue
 				}
+				// 同步巡检每个可见槽位真实窗口矩形，兜底修正游戏引擎吞掉异步缩放或弹回小尺寸的情况。
+				rt.enforceVisibleSlotRects(3)
 				broken, _, _ := dockZOrderHealth(hwnd, vis, allOwn)
 				if !broken {
 					continue
@@ -904,20 +1016,74 @@ func (rt *dockHostRuntime) startZOrderWatch() {
 	}()
 }
 
-// setCover 开关盖住模式：开启时把容器提到最前显示 HTML 菜单/弹窗，关闭时恢复游戏在容器上方。
+// captureAndPushSnapshots 抓取当前所有可见游戏窗口最新画面并推送给前端占位，防止下拉菜单或拖动瞬间黑屏。
+func (rt *dockHostRuntime) captureAndPushSnapshots() {
+	rt.mu.Lock()
+	wv := rt.wv
+	items := make([]dockAttachedSlot, 0, len(rt.slots))
+	for _, sl := range rt.slots {
+		if sl.visible && sl.hwnd != 0 && dockAlive(sl.hwnd) {
+			items = append(items, sl)
+		}
+	}
+	rt.mu.Unlock()
+	if len(items) == 0 || wv == nil {
+		return
+	}
+	hwnds := make([]uintptr, 0, len(items))
+	pidByHwnd := make(map[uintptr]uint32, len(items))
+	for _, sl := range items {
+		hwnds = append(hwnds, sl.hwnd)
+		pidByHwnd[sl.hwnd] = sl.pid
+	}
+	thumbs := CaptureWindowThumbs(hwnds, dockThumbMaxWidth, dockThumbTimeout)
+	snaps := make(map[string]string, len(thumbs))
+	for h, url := range thumbs {
+		if url == "" {
+			continue
+		}
+		pid := pidByHwnd[h]
+		key := strconv.FormatUint(uint64(pid), 10)
+		if pid == 0 {
+			key = strconv.FormatUint(uint64(h), 10)
+		}
+		snaps[key] = url
+	}
+	if len(snaps) > 0 {
+		if raw, err := json.Marshal(snaps); err == nil {
+			js := "window.__dockSetSnapshots && window.__dockSetSnapshots(" + string(raw) + ")"
+			wv.Dispatch(func() {
+				wv.Eval(js)
+			})
+		}
+	}
+}
+
+// setCover 开关盖住模式：开启时先截帧占位再把容器提到最前显示 HTML 菜单/弹窗，关闭时恢复游戏在容器上方。
 func (rt *dockHostRuntime) setCover(on bool) {
 	rt.mu.Lock()
+	alreadyCover := rt.coverMode
+	dragging := rt.dragBusy
 	rt.coverMode = on
 	hwnd := rt.hwnd
+	wv := rt.wv
 	rt.mu.Unlock()
 	if hwnd == 0 {
 		return
 	}
 	if on {
+		if !alreadyCover && !dragging {
+			rt.captureAndPushSnapshots()
+		}
 		procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
 		return
 	}
 	rt.syncZOrderLead(0, false)
+	if !dragging && wv != nil {
+		wv.Dispatch(func() {
+			wv.Eval("window.__dockSetSnapshots && window.__dockSetSnapshots({})")
+		})
+	}
 }
 
 func (rt *dockHostRuntime) notifyNativeMotion(moving bool) {
@@ -1292,7 +1458,7 @@ func (rt *dockHostRuntime) focusGame(pid uint32) {
 	wv := rt.wv
 	rt.mu.Unlock()
 	if target == 0 || !dockAlive(target) {
-		target = FindLargestVisibleWindow(pid)
+		target = dockFindGameWindow(pid)
 	}
 	if target == 0 || !dockAlive(target) {
 		return
@@ -1650,7 +1816,7 @@ func dockActivatedByUserClick(hwnd uintptr) bool {
 	if pt.X < r.Left || pt.X >= r.Right || pt.Y < r.Top || pt.Y >= r.Bottom {
 		return false
 	}
-	if k, _, _ := procGetAsyncKeyState.Call(vkLButton); k&0x8000 != 0 {
+	if k, _, _ := procGetAsyncKeyState.Call(vkLButton); k&0x8001 != 0 {
 		return true
 	}
 	return false
@@ -1683,7 +1849,13 @@ var dockHostFgHookCb = syscall.NewCallback(func(_hook, event, fgHwnd, idObject, 
 	if pid == 0 {
 		pid = wallWindowPID(fgHwnd)
 	}
-	lastFocused := rt.lastFocusedPID
+	now := time.Now()
+	shouldNotifyFocus := false
+	if wv != nil && pid != 0 && (pid != rt.lastFocusNotifyPID || now.Sub(rt.lastFocusNotifyAt) >= 150*time.Millisecond) {
+		shouldNotifyFocus = true
+		rt.lastFocusNotifyPID = pid
+		rt.lastFocusNotifyAt = now
+	}
 	if !minimized {
 		rt.activeGame = fgHwnd
 		if pid != 0 {
@@ -1724,16 +1896,11 @@ var dockHostFgHookCb = syscall.NewCallback(func(_hook, event, fgHwnd, idObject, 
 			wv.Eval("window.__dockCloseMenus && window.__dockCloseMenus()")
 		})
 	}
-	if sl.visible {
+	byUserClick := dockActivatedByUserClick(fgHwnd)
+	// 若为用户点击触发潜在自动切主位，避免先用旧小矩形下发异步 SetWindowPos 与即将到来的新大主区尺寸产生竞态。
+	if sl.visible && !byUserClick {
 		if cur, okG := getWindowRect(fgHwnd); okG && dockRectDrift(cur, sl.screenRc, 4) {
-			gw := sl.screenRc.right - sl.screenRc.left
-			gh := sl.screenRc.bottom - sl.screenRc.top
-			if gw > 20 && gh > 20 {
-				procSetWindowPos.Call(fgHwnd, 0,
-					dockInt32Param(sl.screenRc.left), dockInt32Param(sl.screenRc.top),
-					dockInt32Param(gw), dockInt32Param(gh),
-					swpNoZOrder|swpNoActivate|swpNoSendChanging|swpAsyncWindowPos)
-			}
+			dockApplyWindowRect(fgHwnd, sl.screenRc, !dockSizeDrift(cur, sl.screenRc, 2))
 		}
 	}
 	rt.syncZOrderLead(fgHwnd, true)
@@ -1743,9 +1910,9 @@ var dockHostFgHookCb = syscall.NewCallback(func(_hook, event, fgHwnd, idObject, 
 			rt.syncZOrderLead(h, true)
 		}
 	}(fgHwnd)
-	if wv != nil && pid != 0 && pid != lastFocused {
+	if shouldNotifyFocus {
 		byUser := "false"
-		if dockActivatedByUserClick(fgHwnd) {
+		if byUserClick {
 			byUser = "true"
 		}
 		pidStr := strconv.FormatUint(uint64(pid), 10)
@@ -1827,6 +1994,7 @@ func RunDockWebView(opts WebDockOptions) error {
 	}()
 
 	ApplyDarkTitleBar(hwnd)
+	ApplyAppIcon(hwnd)
 	ForceFullscreenStyle(hwnd)
 	procShowWindow.Call(hwnd, swShow)
 	procSetWindowPos.Call(hwnd, 0,

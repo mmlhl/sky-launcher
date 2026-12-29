@@ -1,7 +1,7 @@
 <!-- @summary 统一毛玻璃暗色单账号备注与画质/帧率/自动进服偏好设置弹层 -->
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from "vue";
-import { X } from "lucide-vue-next";
+import { Save, X } from "lucide-vue-next";
 import type { Account, AccountPatch } from "../api/client";
 import { useI18n } from "../i18n";
 
@@ -80,7 +80,7 @@ onUnmounted(() => window.removeEventListener("keydown", onEsc));
               <option value="">{{ t("prefs.qualityFollow") }}</option>
               <option value="LowPower">{{ t("prefs.qualityLowPower") }}</option>
               <option value="Default">{{ t("prefs.qualityDefault") }}</option>
-              <option value="High">{{ t("prefs.qualityHigh") }}</option>
+              <option value="HighQuality">{{ t("prefs.qualityHigh") }}</option>
               <option value="Presentation">{{ t("prefs.qualityPresentation") }}</option>
             </select>
           </label>
@@ -105,7 +105,9 @@ onUnmounted(() => window.removeEventListener("keydown", onEsc));
       </div>
       <footer class="mfoot">
         <button type="button" class="ctrl-btn" @click="close">{{ t("actions.cancel") }}</button>
-        <button type="button" class="primary-btn" :disabled="busy || !label.trim()" @click="submit">{{ t("actions.save") }}</button>
+        <button type="button" class="primary-btn" :disabled="busy || !label.trim()" @click="submit">
+          <Save :size="13" /><span>{{ t("actions.save") }}</span>
+        </button>
       </footer>
     </div>
   </div>

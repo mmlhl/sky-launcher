@@ -14,6 +14,7 @@ import (
 	"sky-launcher/internal/i18n"
 	"sky-launcher/internal/platform/win"
 	"sky-launcher/internal/release"
+	"sky-launcher/internal/runtime"
 )
 
 const (
@@ -32,6 +33,7 @@ type Config struct {
 	GameDir                  string `json:"game_dir"`
 	MirrorRoot               string `json:"mirror_root"`
 	SteamMode                string `json:"steam_mode"`
+	SteamGameLang            string `json:"steam_game_lang,omitempty"`
 	OAuthProxy               string `json:"oauth_proxy"`
 	AutoFailover             bool   `json:"auto_failover"`
 	PinPCores                bool   `json:"pin_pcores"`
@@ -70,6 +72,7 @@ type Config struct {
 	GameValid                bool   `json:"game_valid"`
 	SteamRunning             bool   `json:"steam_running"`
 	SteamLoggedIn            bool   `json:"steam_logged_in"`
+	SteamActiveID            string `json:"steam_active_id,omitempty"`
 	DataDir                  string `json:"data_dir"`
 	SameDriveOK              bool   `json:"same_drive_ok"`
 }
@@ -90,15 +93,16 @@ type ConfigView struct {
 
 // ChannelBinding 描述绑定在同一个游戏账号下的某个登录渠道。
 type ChannelBinding struct {
-	Channel         auth.Channel `json:"channel"`
-	PlayerID        string       `json:"player_id"`
-	Alias           string       `json:"alias,omitempty"`
-	Authorized      bool         `json:"authorized"`
-	SessionSaved    bool         `json:"session_saved"`
-	LastLoginAt     string       `json:"last_login_at,omitempty"`
-	LastError       string       `json:"last_error,omitempty"`
-	TokenValid      bool         `json:"token_valid"`
-	TokenValidUntil string       `json:"token_valid_until,omitempty"`
+	Channel         auth.Channel   `json:"channel"`
+	PlayerID        string         `json:"player_id"`
+	Alias           string         `json:"alias,omitempty"`
+	AuthRoute       auth.RouteKind `json:"auth_route,omitempty"`
+	Authorized      bool           `json:"authorized"`
+	SessionSaved    bool           `json:"session_saved"`
+	LastLoginAt     string         `json:"last_login_at,omitempty"`
+	LastError       string         `json:"last_error,omitempty"`
+	TokenValid      bool           `json:"token_valid"`
+	TokenValidUntil string         `json:"token_valid_until,omitempty"`
 }
 
 // DuplicateRef 表示检测到相同 TgcUUID 的另一条账号记录。
@@ -123,9 +127,10 @@ type Account struct {
 	DisplayMode     string           `json:"display_mode,omitempty"`
 	AutoEnterMode   string           `json:"auto_enter_mode,omitempty"`
 	LastError       string           `json:"last_error,omitempty"`
-	TokenValid      bool             `json:"token_valid"`
-	TokenValidUntil string           `json:"token_valid_until,omitempty"`
-	SessionSaved    bool             `json:"session_saved"`
+	TokenValid          bool             `json:"token_valid"`
+	TokenValidUntil     string           `json:"token_valid_until,omitempty"`
+	SessionSaved        bool             `json:"session_saved"`
+	MatchesCurrentSteam bool             `json:"matches_current_steam,omitempty"`
 }
 
 // Store 管理 %APPDATA%\SkyLauncher 下按账号 ID 隔离的数据目录。
@@ -166,6 +171,11 @@ func (s *Store) AccountDir(accountID string) string {
 // TokenPath 返回指定账号指定渠道的 DPAPI 凭证路径。
 func (s *Store) TokenPath(accountID string, ch auth.Channel) string {
 	return filepath.Join(s.AccountDir(accountID), "tokens", string(ch)+".dat")
+}
+
+// ProtocolCookiesPath 返回指定账号指定渠道的 DPAPI 协议会话 Cookie 路径（用于纯 HTTP 静默续期）。
+func (s *Store) ProtocolCookiesPath(accountID string, ch auth.Channel) string {
+	return filepath.Join(s.AccountDir(accountID), "tokens", string(ch)+".proto.dat")
 }
 
 // ProfileDir 返回指定账号指定渠道的 WebView2 Cookie 目录。
@@ -347,6 +357,7 @@ func (s *Store) SaveWallGeometry(x, y, w, h int) error {
 
 func (s *Store) normalizeAndEnrichConfig(cfg *Config) {
 	cfg.SteamMode = normalizeSteamMode(cfg.SteamMode)
+	cfg.SteamGameLang = runtime.NormalizeSteamLanguage(cfg.SteamGameLang)
 	if cfg.MirrorRoot == "" && cfg.GameDir != "" {
 		cfg.MirrorRoot = win.DefaultMirrorRoot(cfg.GameDir)
 	}
@@ -388,10 +399,12 @@ func (s *Store) normalizeAndEnrichConfig(cfg *Config) {
 	if strings.TrimSpace(cfg.Locale) != "" {
 		cfg.Locale = i18n.NormalizeLocale(cfg.Locale)
 	}
+	cfg.DefaultQualityMode = runtime.NormalizeQualityMode(cfg.DefaultQualityMode)
 	cfg.GameValid = win.ValidateGameDir(cfg.GameDir)
 	st := win.DetectSteamStatus()
 	cfg.SteamRunning = st.Running
 	cfg.SteamLoggedIn = st.LoggedIn
+	cfg.SteamActiveID = st.SteamID64
 	cfg.DataDir = s.baseDir
 	cfg.SameDriveOK = win.SameDrive(cfg.GameDir, cfg.MirrorRoot)
 }
@@ -442,9 +455,53 @@ func (s *Store) LoadCredential(accountID string, ch auth.Channel) (*auth.Credent
 	return &cred, nil
 }
 
-// DeleteCredential 清理指定账号指定渠道的加密凭证缓存。
+// DeleteCredential 清理指定账号指定渠道的加密凭证缓存与协议会话 Cookie。
 func (s *Store) DeleteCredential(accountID string, ch auth.Channel) {
 	_ = os.Remove(s.TokenPath(accountID, ch))
+	_ = os.Remove(s.ProtocolCookiesPath(accountID, ch))
+}
+
+// SaveProtocolCookies 使用 Windows DPAPI 加密保存协议登录产生的会话 Cookie（供后续纯 HTTP 静默续期）。
+func (s *Store) SaveProtocolCookies(accountID string, ch auth.Channel, cookies []auth.SavedCookie) error {
+	if len(cookies) == 0 {
+		return nil
+	}
+	plain, err := json.Marshal(cookies)
+	if err != nil {
+		return err
+	}
+	cipher, err := win.ProtectData(plain)
+	if err != nil {
+		return err
+	}
+	p := s.ProtocolCookiesPath(accountID, ch)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, cipher, 0o600)
+}
+
+// LoadProtocolCookies 读取并解密指定账号指定渠道的协议会话 Cookie。
+func (s *Store) LoadProtocolCookies(accountID string, ch auth.Channel) ([]auth.SavedCookie, error) {
+	cipher, err := os.ReadFile(s.ProtocolCookiesPath(accountID, ch))
+	if err != nil {
+		return nil, err
+	}
+	plain, err := win.UnprotectData(cipher)
+	if err != nil {
+		return nil, err
+	}
+	var cookies []auth.SavedCookie
+	if err := json.Unmarshal(plain, &cookies); err != nil {
+		return nil, err
+	}
+	return cookies, nil
+}
+
+// HasProtocolCookies 判断指定账号指定渠道是否保存了协议会话 Cookie。
+func (s *Store) HasProtocolCookies(accountID string, ch auth.Channel) bool {
+	fi, err := os.Stat(s.ProtocolCookiesPath(accountID, ch))
+	return err == nil && fi.Size() > 0
 }
 
 func (s *Store) readAccountsLocked() ([]Account, error) {
@@ -484,7 +541,7 @@ func (s *Store) refreshAccountTokenState(acc *Account) {
 		if !b.Authorized && b.LastLoginAt != "" {
 			b.Authorized = true
 		}
-		b.SessionSaved = b.Authorized && win.HasSavedCookies(s.ProfileDir(acc.ID, b.Channel))
+		b.SessionSaved = b.Authorized && (win.HasSavedCookies(s.ProfileDir(acc.ID, b.Channel)) || s.HasProtocolCookies(acc.ID, b.Channel))
 		if b.SessionSaved {
 			acc.SessionSaved = true
 		}

@@ -1,7 +1,7 @@
 <!-- @summary 多开启动选项毛玻璃弹层（排列模式分段选择、实时缩略图预览与画质/小窗参数覆盖） -->
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from "vue";
-import { AlertTriangle, Play, X } from "lucide-vue-next";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { AlertTriangle, Layers, LayoutGrid, Maximize2, PanelLeft, Play, X } from "lucide-vue-next";
 import { apiPost, type AppConfig, type LaunchOptions, type LayoutPlanResult } from "../api/client";
 import { useI18n } from "../i18n";
 import LayoutMiniThumb from "./LayoutMiniThumb.vue";
@@ -10,9 +10,14 @@ const props = defineProps<{
   show: boolean;
   count: number;
   accountLabels: string[];
+  duplicateSteamLabels?: string[];
   config: AppConfig | null;
   busy: boolean;
 }>();
+
+const effectiveCount = computed(() =>
+  Math.max(0, props.count - (props.duplicateSteamLabels?.length || 0))
+);
 
 const emit = defineEmits<{
   (e: "close"): void;
@@ -53,7 +58,7 @@ watch(
 );
 
 watch(
-  () => [props.show, layoutMode.value, smallWindow.value, props.count] as const,
+  () => [props.show, layoutMode.value, smallWindow.value, effectiveCount.value] as const,
   async ([open, mode, smallWin, cnt]) => {
     if (!open || cnt <= 0) {
       plan.value = null;
@@ -79,11 +84,16 @@ watch(
 );
 
 function onConfirm() {
+  const isFullscreen = layoutMode.value === "fullscreen";
   const opts: Omit<LaunchOptions, "ids" | "skip_failed"> = {
     layout_mode: layoutMode.value,
-    small_window: smallWindow.value
+    small_window: isFullscreen ? false : smallWindow.value
   };
-  if (displayMode.value) opts.display_mode = displayMode.value;
+  if (isFullscreen) {
+    opts.display_mode = "fullscreen";
+  } else if (displayMode.value) {
+    opts.display_mode = displayMode.value;
+  }
   if (qualityMode.value) opts.quality_mode = qualityMode.value;
   if (qualityFps.value > 0) opts.quality_fps = qualityFps.value;
   if (autoEnterMode.value === "on") opts.auto_enter = true;
@@ -105,7 +115,7 @@ onUnmounted(() => window.removeEventListener("keydown", onEsc));
       <header class="mhead">
         <div class="mhead-title">
           <b>{{ t("multiLaunch.title") }}</b>
-          <span class="mhead-sub">{{ t("multiLaunch.subtitle", { n: count }) }}</span>
+          <span class="mhead-sub">{{ t("multiLaunch.subtitle", { n: effectiveCount }) }}</span>
         </div>
         <button type="button" class="mclose" @click="emit('close')"><X :size="16" /></button>
       </header>
@@ -116,32 +126,37 @@ onUnmounted(() => window.removeEventListener("keydown", onEsc));
           <span v-if="accountLabels.length > 5" class="acct-chip more">+{{ accountLabels.length - 5 }}</span>
         </div>
 
+        <div v-if="duplicateSteamLabels && duplicateSteamLabels.length > 0" class="plan-hint">
+          <AlertTriangle :size="14" class="plan-hint-ico" />
+          <span class="plan-hint-text">{{ t("multiLaunch.sameSteamWarn", { names: duplicateSteamLabels.join("、") }) }}</span>
+        </div>
+
         <div class="block">
           <div class="block-head">
             <span class="block-label">{{ t("multiLaunch.layoutLabel") }}</span>
           </div>
           <div class="segs segs-full">
             <button type="button" :class="{ on: layoutMode === 'tile' }" @click="layoutMode = 'tile'">
-              {{ t("layoutModes.tile") }}
+              <LayoutGrid :size="13" /><span>{{ t("layoutModes.tile") }}</span>
             </button>
             <button type="button" :class="{ on: layoutMode === 'focus' }" @click="layoutMode = 'focus'">
-              {{ t("layoutModes.focus") }}
+              <PanelLeft :size="13" /><span>{{ t("layoutModes.focus") }}</span>
             </button>
             <button type="button" :class="{ on: layoutMode === 'cascade' }" @click="layoutMode = 'cascade'">
-              {{ t("layoutModes.cascade") }}
+              <Layers :size="13" /><span>{{ t("layoutModes.cascade") }}</span>
             </button>
             <button type="button" :class="{ on: layoutMode === 'fullscreen' }" @click="layoutMode = 'fullscreen'">
-              {{ t("layoutModes.fullscreen") }}
+              <Maximize2 :size="13" /><span>{{ t("layoutModes.fullscreen") }}</span>
             </button>
           </div>
         </div>
 
         <div class="card">
-          <div class="srow compact-row">
+          <div class="srow compact-row" :class="{ 'row-disabled': layoutMode === 'fullscreen' }">
             <div class="srow-meta">
               <div class="srow-title">{{ t("multiLaunch.smallWindow") }}</div>
             </div>
-            <input v-model="smallWindow" type="checkbox" class="switch" />
+            <input v-model="smallWindow" type="checkbox" class="switch" :disabled="layoutMode === 'fullscreen'" />
           </div>
         </div>
 
@@ -159,7 +174,7 @@ onUnmounted(() => window.removeEventListener("keydown", onEsc));
             :work-area="plan?.work_area"
             :rects="plan?.rects || []"
             :fullscreen="layoutMode === 'fullscreen'"
-            :count="count"
+            :count="effectiveCount"
           />
           <div v-if="plan && !plan.feasible && plan.reason" class="plan-hint">
             <AlertTriangle :size="13" class="plan-hint-ico" />
@@ -176,9 +191,14 @@ onUnmounted(() => window.removeEventListener("keydown", onEsc));
         </div>
 
         <div class="opts-grid">
-          <label class="field">
+          <label class="field" :class="{ 'field-disabled': layoutMode === 'fullscreen' }">
             <span>{{ t("prefs.displayMode") }}</span>
-            <select v-model="displayMode" class="ctrl-sel">
+            <select
+              class="ctrl-sel"
+              :disabled="layoutMode === 'fullscreen'"
+              :value="layoutMode === 'fullscreen' ? 'fullscreen' : displayMode"
+              @change="(e) => { displayMode = (e.target as HTMLSelectElement).value; }"
+            >
               <option value="">{{ t("multiLaunch.followConfig") }}</option>
               <option value="window">{{ t("prefs.displayWindow") }}</option>
               <option value="fullscreen">{{ t("prefs.displayFullscreen") }}</option>
@@ -188,11 +208,10 @@ onUnmounted(() => window.removeEventListener("keydown", onEsc));
             <span>{{ t("prefs.qualityMode") }}</span>
             <select v-model="qualityMode" class="ctrl-sel">
               <option value="">{{ t("multiLaunch.followConfig") }}</option>
-              <option value="Presentation">{{ t("multiLaunch.qualityPresentation") }}</option>
-              <option value="High">{{ t("multiLaunch.qualityHigh") }}</option>
-              <option value="Balanced">{{ t("multiLaunch.qualityBalanced") }}</option>
-              <option value="Low">{{ t("multiLaunch.qualityLow") }}</option>
-              <option value="Performance">{{ t("multiLaunch.qualityPerformance") }}</option>
+              <option value="LowPower">{{ t("prefs.qualityLowPower") }}</option>
+              <option value="Default">{{ t("prefs.qualityDefault") }}</option>
+              <option value="HighQuality">{{ t("prefs.qualityHigh") }}</option>
+              <option value="Presentation">{{ t("prefs.qualityPresentation") }}</option>
             </select>
           </label>
           <label class="field">
@@ -217,8 +236,8 @@ onUnmounted(() => window.removeEventListener("keydown", onEsc));
 
       <footer class="mfoot">
         <button type="button" class="ctrl-btn" @click="emit('close')">{{ t("actions.cancel") }}</button>
-        <button type="button" class="primary-btn" :disabled="busy || count <= 0" @click="onConfirm">
-          <Play :size="14" /><span>{{ t("multiLaunch.launchBtn", { n: count }) }}</span>
+        <button type="button" class="primary-btn" :disabled="busy || effectiveCount <= 0" @click="onConfirm">
+          <Play :size="14" /><span>{{ t("multiLaunch.launchBtn", { n: effectiveCount }) }}</span>
         </button>
       </footer>
     </div>
@@ -336,8 +355,28 @@ onUnmounted(() => window.removeEventListener("keydown", onEsc));
   width: 100%;
 }
 
+.segs-full button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
 .compact-row {
   padding: 10px 14px;
+}
+
+.row-disabled {
+  opacity: 0.48;
+}
+
+.row-disabled .switch,
+.field-disabled .ctrl-sel {
+  cursor: not-allowed;
+}
+
+.field-disabled {
+  opacity: 0.65;
 }
 
 .opts-grid {

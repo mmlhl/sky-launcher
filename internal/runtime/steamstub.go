@@ -1,4 +1,4 @@
-// @summary 纯 Go PE 补丁器：基于原版 steam_api64.dll 追加 .stub 实现无 Steam 兜底
+// @summary 纯 Go PE 补丁器：基于原版 steam_api64.dll 追加 .stub 实现无 Steam 兜底与游戏语言继承
 package runtime
 
 import (
@@ -11,31 +11,170 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
+
+	"sky-launcher/internal/platform/win"
 )
 
-// EnsureCachedStub 按原版 steam_api64.dll SHA-256 缓存或生成 .stub 补丁 DLL。
-func EnsureCachedStub(origDLL, cacheDir string) (string, error) {
+var reACFSteamLang = regexp.MustCompile(`(?i)"language"\s+"([a-z]+)"`)
+
+var supportedSteamLanguages = map[string]bool{
+	"schinese":   true,
+	"tchinese":   true,
+	"english":    true,
+	"japanese":   true,
+	"koreana":    true,
+	"french":     true,
+	"german":     true,
+	"spanish":    true,
+	"latam":      true,
+	"portuguese": true,
+	"brazilian":  true,
+	"russian":    true,
+	"italian":    true,
+	"indonesian": true,
+	"vietnamese": true,
+	"thai":       true,
+}
+
+// NormalizeSteamLanguage 规范化用户手动指定的免 Steam 游戏语言（空串表示自动探测，无效值回退为空串）。
+func NormalizeSteamLanguage(lang string) string {
+	v := sanitizeSteamLanguageRaw(lang)
+	if v == "" || !supportedSteamLanguages[v] {
+		return ""
+	}
+	return v
+}
+
+// ResolveSteamLanguage 按优先级解析免 Steam 桩应向游戏返回的标准 Steam 语言名：
+// 0) 用户在设置中显式指定的 explicitLang；
+// 1) Steam 游戏清单 appmanifest_2325290.acf 中的专属语言设置；
+// 2) 本机 Steam 注册表 HKCU\Software\Valve\Steam\Language；
+// 3) 启动器语言 localeHint 或 Windows 系统 UI 语言映射；
+// 4) 兜底 "english"。
+func ResolveSteamLanguage(gameDir, explicitLang, localeHint string) string {
+	if lang := NormalizeSteamLanguage(explicitLang); lang != "" {
+		return lang
+	}
+	if lang := detectACFSteamLanguage(gameDir); lang != "" {
+		return lang
+	}
+	if lang := sanitizeSteamLanguageRaw(win.DetectSteamLanguage()); lang != "" {
+		return lang
+	}
+	if lang := mapLocaleToSteamLanguage(localeHint); lang != "" {
+		return lang
+	}
+	if lang := mapLocaleToSteamLanguage(win.SystemUILocale()); lang != "" {
+		return lang
+	}
+	return "english"
+}
+
+func detectACFSteamLanguage(gameDir string) string {
+	if strings.TrimSpace(gameDir) == "" {
+		return ""
+	}
+	acfPath := filepath.Join(filepath.Clean(gameDir), "..", "..", "appmanifest_2325290.acf")
+	raw, err := os.ReadFile(acfPath)
+	if err != nil {
+		return ""
+	}
+	m := reACFSteamLang.FindStringSubmatch(string(raw))
+	if len(m) < 2 {
+		return ""
+	}
+	return sanitizeSteamLanguageRaw(m[1])
+}
+
+func mapLocaleToSteamLanguage(locale string) string {
+	tag := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(locale, "_", "-")))
+	if tag == "" {
+		return ""
+	}
+	switch {
+	case strings.HasPrefix(tag, "zh-tw"), strings.HasPrefix(tag, "zh-hk"), strings.HasPrefix(tag, "zh-mo"), strings.HasPrefix(tag, "zh-hant"):
+		return "tchinese"
+	case strings.HasPrefix(tag, "zh"):
+		return "schinese"
+	case strings.HasPrefix(tag, "ja"):
+		return "japanese"
+	case strings.HasPrefix(tag, "ko"):
+		return "koreana"
+	case strings.HasPrefix(tag, "fr"):
+		return "french"
+	case strings.HasPrefix(tag, "de"):
+		return "german"
+	case strings.HasPrefix(tag, "it"):
+		return "italian"
+	case strings.HasPrefix(tag, "id"):
+		return "indonesian"
+	case strings.HasPrefix(tag, "ru"):
+		return "russian"
+	case strings.HasPrefix(tag, "vi"):
+		return "vietnamese"
+	case strings.HasPrefix(tag, "th"):
+		return "thai"
+	case strings.HasPrefix(tag, "pt-br"):
+		return "brazilian"
+	case strings.HasPrefix(tag, "pt"):
+		return "portuguese"
+	case strings.HasPrefix(tag, "es-419"), strings.HasPrefix(tag, "es-mx"), strings.HasPrefix(tag, "es-ar"), strings.HasPrefix(tag, "es-co"):
+		return "latam"
+	case strings.HasPrefix(tag, "es"):
+		return "spanish"
+	case strings.HasPrefix(tag, "en"):
+		return "english"
+	default:
+		return ""
+	}
+}
+
+func sanitizeSteamLanguageRaw(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" || len(s) > 32 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return ""
+		}
+	}
+	return s
+}
+
+func sanitizeSteamLanguage(s string) string {
+	if v := sanitizeSteamLanguageRaw(s); v != "" {
+		return v
+	}
+	return "english"
+}
+
+// EnsureCachedStub 按原版 steam_api64.dll SHA-256 与目标 Steam 语言缓存或生成 .stub 补丁 DLL。
+func EnsureCachedStub(origDLL, cacheDir, steamLang string) (string, error) {
 	raw, err := os.ReadFile(origDLL)
 	if err != nil {
 		return "", err
 	}
+	lang := sanitizeSteamLanguage(steamLang)
 	sum := sha256.Sum256(raw)
 	tag := hex.EncodeToString(sum[:8])
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return "", err
 	}
-	outPath := filepath.Join(cacheDir, "steam_stub_"+tag+".dll")
+	outPath := filepath.Join(cacheDir, "steam_stub_"+tag+"_"+lang+".dll")
 	if info, err := os.Stat(outPath); err == nil && info.Size() > 0 {
 		return outPath, nil
 	}
-	if err := BuildSteamStubDLL(origDLL, outPath); err != nil {
+	if err := BuildSteamStubDLL(origDLL, outPath, lang); err != nil {
 		return "", err
 	}
 	return outPath, nil
 }
 
 // BuildSteamStubDLL 读取原版 steam_api64.dll 并在尾部追加 .stub 节区与 0xA8 回调触发器。
-func BuildSteamStubDLL(origPath, outPath string) error {
+func BuildSteamStubDLL(origPath, outPath, steamLang string) error {
 	orig, err := os.ReadFile(origPath)
 	if err != nil {
 		return err
@@ -82,7 +221,7 @@ func BuildSteamStubDLL(origPath, outPath string) error {
 
 	out := make([]byte, stubRawOff)
 	copy(out, orig)
-	stub := buildStubSection(stubRVA, rvaInitCounter)
+	stub := buildStubSection(stubRVA, rvaInitCounter, steamLang)
 
 	patchBytes := func(rva uint32, b []byte) error {
 		off, ok := rvaToOffset(pf, rva)

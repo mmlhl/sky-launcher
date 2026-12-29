@@ -188,7 +188,7 @@ func queryProcessImagePath(pid uint32) string {
 	return syscall.UTF16ToString(buf[:size])
 }
 
-// ApplyDarkTitleBar 为窗口启用 Win10/11 沉浸式深色标题栏与 Win11 圆角。
+// ApplyDarkTitleBar 为保留系统标题栏的辅助窗口启用 Win10/11 深色标题栏、圆角与玄夜标题栏底色。
 func ApplyDarkTitleBar(hwnd uintptr) {
 	if hwnd == 0 {
 		return
@@ -199,4 +199,11 @@ func ApplyDarkTitleBar(hwnd uintptr) {
 	if hr, _, _ := procDwmSetWinAttr.Call(hwnd, 20, uintptr(unsafe.Pointer(&dark)), 4); hr != 0 {
 		_, _, _ = procDwmSetWinAttr.Call(hwnd, 19, uintptr(unsafe.Pointer(&dark)), 4)
 	}
+	// Win11 显式锁定标题栏底色(#0b0b0d)、文字色(#f4f2ef)与边框色(#222226)，防止浅色系统主题反白
+	captionColor := uint32(0x000D0B0B) // COLORREF BGR
+	textColor := uint32(0x00EFF2F4)
+	borderColor := uint32(0x00262222)
+	_, _, _ = procDwmSetWinAttr.Call(hwnd, 35, uintptr(unsafe.Pointer(&captionColor)), 4)
+	_, _, _ = procDwmSetWinAttr.Call(hwnd, 36, uintptr(unsafe.Pointer(&textColor)), 4)
+	_, _, _ = procDwmSetWinAttr.Call(hwnd, 34, uintptr(unsafe.Pointer(&borderColor)), 4)
 }

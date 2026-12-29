@@ -29,7 +29,8 @@ type builtStub struct {
 	rvaRunCB    uint32
 }
 
-func buildStubSection(stubRVA, rvaInitCounter uint32) builtStub {
+func buildStubSection(stubRVA, rvaInitCounter uint32, steamLang string) builtStub {
+	steamLang = sanitizeSteamLanguage(steamLang)
 	stub := make([]byte, stubSectionSize)
 	sc := stubStrings
 	addStr := func(s string) uint32 {
@@ -41,7 +42,7 @@ func buildStubSection(stubRVA, rvaInitCounter uint32) builtStub {
 	}
 	rvaEmpty := addStr("")
 	rvaPlayer := addStr("Player")
-	rvaEnglish := addStr("english")
+	rvaLang := addStr(steamLang)
 	rvaSteamFr := addStr("SteamFr")
 	rvaSteamUs := addStr("SteamUs")
 	rvaSteamAp := addStr("STEAMAP")
@@ -76,7 +77,7 @@ func buildStubSection(stubRVA, rvaInitCounter uint32) builtStub {
 	rvaRet1 := emit(0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3)
 	rvaRetEmpty := curRVA(); leaRAX(rvaEmpty); emit(0xC3)
 	rvaRetPlayer := curRVA(); leaRAX(rvaPlayer); emit(0xC3)
-	rvaRetEnglish := curRVA(); leaRAX(rvaEnglish); emit(0xC3)
+	rvaRetLang := curRVA(); leaRAX(rvaLang); emit(0xC3)
 
 	rvaGetSteamID := curRVA()
 	emit(0x48, 0xB8); emitU64(0x0110000100000001)
@@ -134,12 +135,12 @@ func buildStubSection(stubRVA, rvaInitCounter uint32) builtStub {
 		emit(0x48, 0x8D, 0x3D); emitI32(int32(stubRVA+vtblOff+slotIdx*8) - int32(curRVA()+4))
 		emit(0x48, 0x89, 0x07)
 	}
-	patchSlot(stubVtblGeneric, 23, rvaRetEnglish)
+	patchSlot(stubVtblGeneric, 23, rvaRetLang)
 	patchSlot(stubVtblFriends, 0, rvaRetPlayer)
 	patchSlot(stubVtblUser, 1, rvaRet1)
 	patchSlot(stubVtblUser, 2, rvaGetSteamID)
 	patchSlot(stubVtblUser, 14, rvaGetAuthTicket)
-	patchSlot(stubVtblApps, 4, rvaRetEnglish)
+	patchSlot(stubVtblApps, 4, rvaRetLang)
 	patchSlot(stubVtblApps, 23, rvaRetEmpty)
 
 	for _, pair := range [][2]uint32{

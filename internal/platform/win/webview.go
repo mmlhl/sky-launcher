@@ -127,7 +127,8 @@ func RunDesktopWindowWithOptions(opts DesktopWindowOptions) error {
 		mainWinMu.Unlock()
 	}()
 	ApplyWindowGeometry(hwnd, opts.Geometry, opts.DefaultWidth, opts.DefaultHeight)
-	ApplyDarkTitleBar(hwnd)
+	ApplyAppIcon(hwnd)
+	MakeBorderless(hwnd)
 
 	tray, trayErr := StartTray(opts.Title, TrayCallbacks{
 		OnShow: func() {

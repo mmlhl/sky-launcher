@@ -13,7 +13,7 @@ import (
 )
 
 // PrepareMirror 创建或复用隔离镜像目录，清理旧 Sky.log，并写入脱 Steam 或原版 steam_api64.dll。
-func PrepareMirror(gameDir, mirrorDir, stubCacheDir string, steamFree bool) (string, error) {
+func PrepareMirror(gameDir, mirrorDir, stubCacheDir string, steamFree bool, steamLang string) (string, error) {
 	if !win.ValidateGameDir(gameDir) {
 		return "", fmt.Errorf("无效的光遇国际服目录: %s", gameDir)
 	}
@@ -39,7 +39,7 @@ func PrepareMirror(gameDir, mirrorDir, stubCacheDir string, steamFree bool) (str
 	dstSteam := filepath.Join(mirrorDir, "steam_api64.dll")
 	_ = os.Remove(dstSteam)
 	if steamFree {
-		stubPath, err := EnsureCachedStub(origSteam, stubCacheDir)
+		stubPath, err := EnsureCachedStub(origSteam, stubCacheDir, steamLang)
 		if err != nil {
 			return "", fmt.Errorf("生成脱 Steam 补丁失败: %w", err)
 		}

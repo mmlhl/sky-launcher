@@ -87,6 +87,7 @@ func (p *WebOAuthProvider) Acquire(ctx context.Context, opts AcquireOptions) (*C
 		Alias:     raw.Alias,
 		Token:     raw.Token,
 		ExpiresAt: exp,
+		AuthRoute: RouteWeb,
 	}, nil
 }
 

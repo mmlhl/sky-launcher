@@ -26,11 +26,15 @@ const CurrentSteamAccountID = "steam-current"
 type Service struct {
 	store      *Store
 	auth       *auth.Registry
+	protoAuth  *auth.ProtocolRegistry
 	tunnel     tunnel.Provider
 	runtime    runtime.Launcher
 	guard      *RuntimeGuard
 	dockHub    *DockStateHub
 	downloader *release.Downloader
+
+	protoMu       sync.Mutex
+	protoSessions map[string]*managedProtocolSession
 
 	provMu            sync.Mutex
 	cachedProv        *release.ProvenanceResult
@@ -52,12 +56,16 @@ func NewService(store *Store, authReg *auth.Registry, tun tunnel.Provider, rt ru
 	if mgr, ok := rt.(*runtime.Manager); ok && store != nil {
 		mgr.SetOnTgcUUID(store.SetAccountTgcUUID)
 	}
+	protoReg := auth.NewProtocolRegistry()
+	auth.RegisterDefaultProtocols(protoReg)
 	svc := &Service{
-		store:      store,
-		auth:       authReg,
-		tunnel:     tun,
-		runtime:    rt,
-		downloader: release.NewDownloader(),
+		store:         store,
+		auth:          authReg,
+		protoAuth:     protoReg,
+		tunnel:        tun,
+		runtime:       rt,
+		downloader:    release.NewDownloader(),
+		protoSessions: make(map[string]*managedProtocolSession),
 	}
 	var listFn func() []runtime.Instance
 	if rt != nil {
@@ -301,9 +309,6 @@ func (s *Service) SyncAccountLinks(ctx context.Context, accountID string) (Accou
 
 	var cred *auth.Credential
 	for _, ch := range cands {
-		if ch == auth.ChannelSteam {
-			continue
-		}
 		if c, cErr := s.store.LoadCredential(acc.ID, ch); cErr == nil && c != nil && time.Until(c.ExpiresAt) > 2*time.Minute {
 			cred = c
 			break
@@ -311,9 +316,6 @@ func (s *Service) SyncAccountLinks(ctx context.Context, accountID string) (Accou
 	}
 	if cred == nil {
 		for _, ch := range cands {
-			if ch == auth.ChannelSteam {
-				continue
-			}
 			c, aErr := s.acquireChannel(ctx, acc.ID, ch, true, true, 12)
 			if aErr == nil && c != nil {
 				cred = c
@@ -477,6 +479,14 @@ func (s *Service) acquireChannel(ctx context.Context, accountID string, ch auth.
 		}
 	}
 	proxyURL := s.resolveOAuthProxy(ctx, "oauth-"+accountID)
+	if silent {
+		if cred, ok := s.tryProtocolSilentRefresh(ctx, accountID, ch, proxyURL); ok {
+			return cred, nil
+		}
+		if failOnly && !win.HasSavedCookies(profDir) && s.protoAuth.Has(ch) {
+			return nil, fmt.Errorf("%s 协议会话已失效，请重新扫码登录", ch)
+		}
+	}
 	cred, err := prov.Acquire(ctx, auth.AcquireOptions{
 		ProfileDir:       profDir,
 		Silent:           silent,

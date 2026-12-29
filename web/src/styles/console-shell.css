@@ -223,19 +223,7 @@
 .listcontext span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .listcontext.error, .tagfeedback.error { color: var(--bad); }
 
-.listselection {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 5px;
-  padding: 5px 12px;
-  border-top: 1px solid var(--line);
-  background: color-mix(in srgb, var(--acc) 7%, var(--s1));
-  color: var(--acc);
-  font-size: 11px;
-}
-.listselection button, .search-empty button {
+.search-empty button {
   padding: 0;
   border: 0;
   background: transparent;
@@ -243,7 +231,7 @@
   font: inherit;
   cursor: pointer;
 }
-.listselection button:hover, .search-empty button:hover { color: var(--acc); }
+.search-empty button:hover { color: var(--acc); }
 
 .lempty {
   flex: 1;

@@ -5,6 +5,7 @@ import ShellHost from "./shell/ShellHost.vue";
 import type { ShellState, WorkspaceTab } from "./shell/contract";
 import AccountDetailView from "./views/AccountDetailView.vue";
 import AddAccountModal from "./views/AddAccountModal.vue";
+import ProtocolQrModal from "./views/ProtocolQrModal.vue";
 import SettingsModal from "./views/SettingsModal.vue";
 import TunnelView from "./views/TunnelView.vue";
 import LaunchGroupsView from "./views/LaunchGroupsView.vue";
@@ -14,6 +15,7 @@ import HintBanner, { type HintBannerItem } from "./components/HintBanner.vue";
 import MultiLaunchModal from "./components/MultiLaunchModal.vue";
 import PartialLaunchModal from "./components/PartialLaunchModal.vue";
 import ReleaseNotice from "./components/ReleaseNotice.vue";
+import TitleBar from "./components/TitleBar.vue";
 import UpdateModal from "./components/UpdateModal.vue";
 import UserAgreementModal from "./components/UserAgreementModal.vue";
 import {
@@ -23,17 +25,22 @@ import {
   apiPatch,
   apiPost,
   apiPut,
+  getAuthCapabilities,
   quitApp,
+  windowResize,
   type Account,
   type AccountPatch,
   type AddAccountResult,
   type AppConfig,
   type ArrangeResult,
+  type AuthChannelCapability,
+  type AuthRouteKind,
   type DuplicateRef,
   type LaunchFailure,
   type LaunchGroup,
   type LaunchOptions,
   type LaunchResult,
+  type ProtocolAuthState,
   type ReleaseLatest,
   type RunningInstance,
   type TunnelStatus,
@@ -50,6 +57,17 @@ const { maskEnabled, setMask, maskText } = useMask();
 
 const showAdd = ref(false);
 const addModalMode = ref<"add" | "bind">("add");
+const authCapabilities = ref<AuthChannelCapability[]>([]);
+const protocolQrState = ref<{
+  show: boolean;
+  channel: string;
+  intent: "add" | "bind" | "login";
+  accountId?: string;
+}>({
+  show: false,
+  channel: "",
+  intent: "add"
+});
 const showSettings = ref(false);
 const showAccountSettings = ref(false);
 const showMultiLaunch = ref(false);
@@ -58,6 +76,8 @@ const agreementMandatory = ref(false);
 const agreementSubmitting = ref(false);
 const groupsRefreshKey = ref(0);
 const wallOpen = ref(false);
+const windowZoomed = ref(false);
+const resizeEdges = ["n", "s", "e", "w", "ne", "nw", "se", "sw"] as const;
 const lastLaunchOpts = ref<Omit<LaunchOptions, "ids" | "skip_failed">>({});
 const partialState = ref<{ show: boolean; failed: LaunchFailure[]; readyIds: string[] }>({
   show: false,
@@ -107,6 +127,13 @@ const checkedAccountLabels = computed(() =>
     return maskText(label);
   })
 );
+const duplicateSteamLabels = computed(() => {
+  if (!state.checkedIds.includes("steam-current")) return [];
+  const checkedSet = new Set(state.checkedIds);
+  return state.accounts
+    .filter((a) => checkedSet.has(a.id) && a.matches_current_steam === true)
+    .map((a) => maskText(a.label));
+});
 
 const nowMs = ref(Date.now());
 const stoppingIds = reactive(new Set<string>());
@@ -123,13 +150,14 @@ function canStopInstance(inst: RunningInstance): boolean {
 
 async function refreshAll() {
   try {
-    const [h, cfg, tun, accs, insts, wall] = await Promise.all([
+    const [h, cfg, tun, accs, insts, wall, caps] = await Promise.all([
       apiGet<{ status: string }>("/api/health"),
       apiGet<AppConfig>("/api/config"),
       apiGet<TunnelStatus>("/api/tunnel/status"),
       apiGet<Account[]>("/api/accounts"),
       apiGet<RunningInstance[]>("/api/instances"),
-      apiGet<WallStatus>("/api/wall/status").catch(() => ({ open: false }))
+      apiGet<WallStatus>("/api/wall/status").catch(() => ({ open: false })),
+      getAuthCapabilities().catch(() => ({ channels: [] }))
     ]);
     state.health = h.status;
     state.config = cfg;
@@ -137,6 +165,7 @@ async function refreshAll() {
     state.accounts = accs;
     state.instances = insts;
     wallOpen.value = Boolean(wall?.open);
+    authCapabilities.value = caps?.channels || [];
     nowMs.value = Date.now();
     syncRuntimeTimers();
     state.railWidth = cfg.rail_width || 264;
@@ -188,6 +217,18 @@ function toggleCheck(id: string) {
   else state.checkedIds.push(id);
 }
 
+function notifySkippedLaunches(res?: LaunchResult) {
+  if (!res?.skipped?.length) return;
+  for (const sk of res.skipped) {
+    toast.info(
+      t("steam.dedupSkippedToast", {
+        skipped: maskText(sk.label),
+        kept: maskText(sk.kept_label || "Steam")
+      })
+    );
+  }
+}
+
 async function launchIDs(ids: string[], skipFailed = false, opts?: Omit<LaunchOptions, "ids" | "skip_failed">) {
   const effectiveOpts = opts ?? lastLaunchOpts.value;
   if (opts !== undefined) {
@@ -200,6 +241,7 @@ async function launchIDs(ids: string[], skipFailed = false, opts?: Omit<LaunchOp
     return;
   }
   partialState.value.show = false;
+  notifySkippedLaunches(res);
   if (res?.instances?.length) {
     const byId = new Map(state.instances.map((i) => [i.instance_id, i]));
     for (const inst of res.instances) {
@@ -214,16 +256,13 @@ async function launchIDs(ids: string[], skipFailed = false, opts?: Omit<LaunchOp
   toast.success(t("messages.launched"));
 }
 
-// OAuth 首次建号或为选中账号绑定备用登录渠道
-const onAddOrBind = (channel: string) => {
-  if (addModalMode.value === "bind" && selectedAccount.value) {
-    const id = selectedAccount.value.id;
-    return runAction(async () => {
-      await apiPost(`/api/accounts/${id}/bind`, { channel });
-      showAdd.value = false;
-      await refreshAll();
-    }, t("accounts.boundOk"));
-  }
+function channelPrefersProtocol(channel: string): boolean {
+  const cap = authCapabilities.value.find((c) => c.channel === channel);
+  if (!cap) return false;
+  return cap.default_route === "protocol" && cap.routes.some((r) => r.route === "protocol" && r.available);
+}
+
+function runWebAdd(channel: string) {
   return runAction(async () => {
     const res = await apiPost<AddAccountResult>("/api/accounts", { channel });
     showAdd.value = false;
@@ -238,6 +277,40 @@ const onAddOrBind = (channel: string) => {
       };
     }
   }, t("messages.saved"));
+}
+
+function runWebBind(id: string, channel: string, okKey = "accounts.boundOk") {
+  return runAction(async () => {
+    await apiPost(`/api/accounts/${id}/bind`, { channel });
+    showAdd.value = false;
+    await refreshAll();
+  }, t(okKey));
+}
+
+function runWebLogin(id: string, channel?: string) {
+  return runAction(async () => {
+    await apiPost(`/api/accounts/${id}/login`, { channel: channel || "", silent: false });
+    await refreshAll();
+  }, t("messages.loginOk"));
+}
+
+// OAuth 首次建号或为选中账号绑定备用登录渠道（按选中路线分派网页或应用内协议扫码）
+const onAddOrBind = (channel: string, route: AuthRouteKind) => {
+  const isBind = addModalMode.value === "bind" && selectedAccount.value;
+  if (route === "protocol") {
+    showAdd.value = false;
+    protocolQrState.value = {
+      show: true,
+      channel,
+      intent: isBind ? "bind" : "add",
+      accountId: isBind ? selectedAccount.value!.id : undefined
+    };
+    return;
+  }
+  if (isBind) {
+    return runWebBind(selectedAccount.value!.id, channel);
+  }
+  return runWebAdd(channel);
 };
 
 const onUpdateAccount = (id: string, patch: AccountPatch) =>
@@ -252,11 +325,20 @@ const onReorder = (ids: string[]) =>
     state.accounts = await apiPost<Account[]>("/api/accounts/reorder", { ids });
   }, t("messages.reordered"));
 
-const onLogin = (id: string, channel?: string) =>
-  runAction(async () => {
-    await apiPost(`/api/accounts/${id}/login`, { channel: channel || "", silent: false });
-    await refreshAll();
-  }, t("messages.loginOk"));
+const onLogin = (id: string, channel?: string) => {
+  const acc = state.accounts.find((a) => a.id === id);
+  const targetChannel = channel || acc?.channel || "";
+  if (targetChannel && channelPrefersProtocol(targetChannel)) {
+    protocolQrState.value = {
+      show: true,
+      channel: targetChannel,
+      intent: "login",
+      accountId: id
+    };
+    return;
+  }
+  return runWebLogin(id, targetChannel);
+};
 
 const onSetPrimary = (id: string, channel: string) =>
   runAction(async () => {
@@ -276,11 +358,51 @@ const onSyncLinks = (id: string) =>
     await refreshAll();
   }, t("accounts.syncLinksOk"));
 
-const onAuthorizeLinked = (id: string, channel: string) =>
-  runAction(async () => {
-    await apiPost(`/api/accounts/${id}/bind`, { channel });
-    await refreshAll();
-  }, t("accounts.authorizedOk"));
+const onAuthorizeLinked = (id: string, channel: string) => {
+  if (channelPrefersProtocol(channel)) {
+    protocolQrState.value = {
+      show: true,
+      channel,
+      intent: "bind",
+      accountId: id
+    };
+    return;
+  }
+  return runWebBind(id, channel, "accounts.authorizedOk");
+};
+
+async function onProtocolQrCompleted(res: ProtocolAuthState) {
+  if (res.intent === "add" && res.account) {
+    state.selectedAccountId = res.account.id;
+    state.activeTab = "accounts";
+  }
+  await refreshAll();
+  if (res.intent === "add") {
+    toast.success(t("messages.saved"));
+    if (res.duplicate_of && res.account) {
+      dupMergeState.value = {
+        show: true,
+        newAccount: res.account,
+        duplicateOf: res.duplicate_of
+      };
+    }
+  } else if (res.intent === "bind") {
+    toast.success(t("accounts.boundOk"));
+  } else {
+    toast.success(t("messages.loginOk"));
+  }
+}
+
+function onProtocolQrFallbackWeb() {
+  const { channel, intent, accountId } = protocolQrState.value;
+  if (intent === "login" && accountId) {
+    void runWebLogin(accountId, channel);
+  } else if (intent === "bind" && accountId) {
+    void runWebBind(accountId, channel);
+  } else if (channel) {
+    void runWebAdd(channel);
+  }
+}
 
 const onMergeAccount = (targetId: string, sourceId: string) =>
   runAction(async () => {
@@ -334,6 +456,7 @@ const onToggleWall = () =>
   });
 
 async function onGroupLaunched(res: LaunchResult, group: LaunchGroup) {
+  notifySkippedLaunches(res);
   if (res?.instances?.length) {
     const byId = new Map(state.instances.map((i) => [i.instance_id, i]));
     for (const inst of res.instances) byId.set(inst.instance_id, inst);
@@ -488,6 +611,7 @@ const hasModalOpen = computed(
     showAgreement.value ||
     showSettings.value ||
     showAdd.value ||
+    protocolQrState.value.show ||
     showAccountSettings.value ||
     showMultiLaunch.value ||
     manualUpdateState.value.open ||
@@ -637,6 +761,13 @@ function onCloseAgreement() {
   showAgreement.value = false;
 }
 
+function onResizeEdgeDown(edge: string, e: PointerEvent) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  window.getSelection()?.removeAllRanges();
+  void windowResize(edge).catch(() => {});
+}
+
 async function onDataChanged() {
   groupsRefreshKey.value += 1;
   await refreshAll();
@@ -698,142 +829,183 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <ShellHost
-    :state="state"
-    :can-stop-instance="canStopInstance"
-    @select-tab="(tab: WorkspaceTab) => (state.activeTab = tab)"
-    @select-account="(id: string) => (state.selectedAccountId = id)"
-    @toggle-check="toggleCheck"
-    @set-checked="(ids: string[]) => (state.checkedIds = ids)"
-    @open-add="addModalMode = 'add'; showAdd = true"
-    @open-settings="showSettings = true"
-    @launch-batch="onLaunchBatch"
-    @stop-batch="onStopBatch"
-    @delete-batch="onDeleteBatch"
-    @reorder-accounts="onReorder"
-    @toggle-mask="toggleMask"
-    @save-rail-width="(w: number) => { state.railWidth = w; persistConfigPatch({ rail_width: w }); }"
-    @change-locale="onChangeLocale"
-  >
-    <div v-if="showHints && hintItems.length > 0" class="hint-overlay">
-      <HintBanner :items="hintItems" @action="onHintAction" />
+  <div class="app-frame">
+    <TitleBar v-model:zoomed="windowZoomed" />
+
+    <div class="app-body">
+      <ShellHost
+        :state="state"
+        :can-stop-instance="canStopInstance"
+        @select-tab="(tab: WorkspaceTab) => (state.activeTab = tab)"
+        @select-account="(id: string) => (state.selectedAccountId = id)"
+        @toggle-check="toggleCheck"
+        @set-checked="(ids: string[]) => (state.checkedIds = ids)"
+        @open-add="addModalMode = 'add'; showAdd = true"
+        @open-settings="showSettings = true"
+        @launch-batch="onLaunchBatch"
+        @stop-batch="onStopBatch"
+        @delete-batch="onDeleteBatch"
+        @reorder-accounts="onReorder"
+        @toggle-mask="toggleMask"
+        @save-rail-width="(w: number) => { state.railWidth = w; persistConfigPatch({ rail_width: w }); }"
+        @change-locale="onChangeLocale"
+      >
+        <div v-if="showHints && hintItems.length > 0" class="hint-overlay">
+          <HintBanner :items="hintItems" @action="onHintAction" />
+        </div>
+
+        <AccountDetailView
+          v-if="state.activeTab === 'accounts'"
+          :account-id="state.selectedAccountId"
+          :account="selectedAccount"
+          :all-tags="allTags"
+          :instance="selectedInstance"
+          :instances="state.instances"
+          :config="state.config"
+          :busy="state.busy"
+          :wall-open="wallOpen"
+          :can-stop-instance="canStopInstance"
+          @launch="onLaunchOne"
+          @login="onLogin"
+          @stop="onStop"
+          @delete="onDelete"
+          @open-settings="showAccountSettings = true"
+          @open-app-settings="showSettings = true"
+          @open-bind="addModalMode = 'bind'; showAdd = true"
+          @sync-links="onSyncLinks"
+          @authorize-linked="onAuthorizeLinked"
+          @set-primary="onSetPrimary"
+          @remove-binding="onRemoveBinding"
+          @merge-account="onMergeAccount"
+          @update-tags="onUpdateAccount"
+          @arrange="onArrange"
+          @toggle-small-window="onSavePatch({ small_window: !state.config?.small_window })"
+          @toggle-wall="onToggleWall"
+        />
+        <LaunchGroupsView
+          v-else-if="state.activeTab === 'groups'"
+          :key="groupsRefreshKey"
+          :accounts="state.accounts"
+          :instances="state.instances"
+          :config="state.config"
+          :busy="state.busy"
+          @group-launched="onGroupLaunched"
+        />
+        <TunnelView v-else :tunnel="state.tunnel" :config="state.config" :busy="state.busy" @save-patch="onSavePatch" />
+
+        <AddAccountModal
+          v-model:show="showAdd"
+          :busy="state.busy"
+          :mode="addModalMode"
+          :capabilities="authCapabilities"
+          :bound-channels="addModalMode === 'bind' ? (selectedAccount?.bindings || []).filter((b) => b.authorized).map((b) => b.channel) : []"
+          :linked-channels="addModalMode === 'bind' ? (selectedAccount?.bindings || []).filter((b) => !b.authorized).map((b) => b.channel) : []"
+          @submit="onAddOrBind"
+        />
+        <ProtocolQrModal
+          v-model:show="protocolQrState.show"
+          :channel="protocolQrState.channel"
+          :intent="protocolQrState.intent"
+          :account-id="protocolQrState.accountId"
+          @completed="onProtocolQrCompleted"
+          @fallback-web="onProtocolQrFallbackWeb"
+        />
+        <SettingsModal
+          v-model:show="showSettings"
+          :config="state.config"
+          :busy="state.busy"
+          @save-patch="onSavePatch"
+          @detect="onDetect"
+          @pick-folder="onPickFolder"
+          @open-logs="onOpenLogs"
+          @clear-cache="onClearCache"
+          @change-locale="onChangeLocale"
+          @data-changed="onDataChanged"
+          @open-agreement="onOpenAgreement"
+          @open-update="onOpenManualUpdate"
+        />
+        <AccountSettingsModal v-model:show="showAccountSettings" :account="selectedAccount" :busy="state.busy" @save="onUpdateAccount" />
+        <MultiLaunchModal
+          :show="showMultiLaunch"
+          :count="state.checkedIds.length"
+          :account-labels="checkedAccountLabels"
+          :duplicate-steam-labels="duplicateSteamLabels"
+          :config="state.config"
+          :busy="state.busy"
+          @close="showMultiLaunch = false"
+          @confirm="onConfirmMultiLaunch"
+        />
+        <PartialLaunchModal
+          v-model:show="partialState.show"
+          :failed="partialState.failed"
+          :ready-count="partialState.readyIds.length"
+          :busy="state.busy"
+          @confirm-skip="onConfirmPartial"
+        />
+        <DuplicateMergeModal
+          v-model:show="dupMergeState.show"
+          :new-account="dupMergeState.newAccount"
+          :duplicate-of="dupMergeState.duplicateOf"
+          :busy="state.busy"
+          @merge="onConfirmDupMerge"
+        />
+        <UpdateModal
+          :open="manualUpdateState.open"
+          :latest="manualUpdateState.latest"
+          :changelogs="manualUpdateState.changelogs"
+          :current-version="state.config?.app_version || ''"
+          :current-build="state.config?.app_build || 0"
+          :allow-dismiss="false"
+          @close="manualUpdateState.open = false"
+          @dismiss="manualUpdateState.open = false"
+        />
+        <ReleaseNotice
+          :config="state.config"
+          :enabled="Boolean(state.config && state.config.agreement_accepted !== false)"
+          @config-updated="onConfigUpdated"
+        />
+        <UserAgreementModal
+          :open="showAgreement"
+          :mandatory="agreementMandatory"
+          :submitting="agreementSubmitting"
+          @accept="onAcceptAgreement"
+          @decline="onDeclineAgreement"
+          @close="onCloseAgreement"
+        />
+      </ShellHost>
     </div>
 
-    <AccountDetailView
-      v-if="state.activeTab === 'accounts'"
-      :account-id="state.selectedAccountId"
-      :account="selectedAccount"
-      :all-tags="allTags"
-      :instance="selectedInstance"
-      :instances="state.instances"
-      :config="state.config"
-      :busy="state.busy"
-      :wall-open="wallOpen"
-      :can-stop-instance="canStopInstance"
-      @launch="onLaunchOne"
-      @login="onLogin"
-      @stop="onStop"
-      @delete="onDelete"
-      @open-settings="showAccountSettings = true"
-      @open-app-settings="showSettings = true"
-      @open-bind="addModalMode = 'bind'; showAdd = true"
-      @sync-links="onSyncLinks"
-      @authorize-linked="onAuthorizeLinked"
-      @set-primary="onSetPrimary"
-      @remove-binding="onRemoveBinding"
-      @merge-account="onMergeAccount"
-      @update-tags="onUpdateAccount"
-      @arrange="onArrange"
-      @toggle-small-window="onSavePatch({ small_window: !state.config?.small_window })"
-      @toggle-wall="onToggleWall"
-    />
-    <LaunchGroupsView
-      v-else-if="state.activeTab === 'groups'"
-      :key="groupsRefreshKey"
-      :accounts="state.accounts"
-      :instances="state.instances"
-      :config="state.config"
-      :busy="state.busy"
-      @group-launched="onGroupLaunched"
-    />
-    <TunnelView v-else :tunnel="state.tunnel" :config="state.config" :busy="state.busy" @save-patch="onSavePatch" />
-
-    <AddAccountModal
-      v-model:show="showAdd"
-      :busy="state.busy"
-      :mode="addModalMode"
-      :bound-channels="addModalMode === 'bind' ? (selectedAccount?.bindings || []).filter((b) => b.authorized).map((b) => b.channel) : []"
-      :linked-channels="addModalMode === 'bind' ? (selectedAccount?.bindings || []).filter((b) => !b.authorized).map((b) => b.channel) : []"
-      @submit="onAddOrBind"
-    />
-    <SettingsModal
-      v-model:show="showSettings"
-      :config="state.config"
-      :busy="state.busy"
-      @save-patch="onSavePatch"
-      @detect="onDetect"
-      @pick-folder="onPickFolder"
-      @open-logs="onOpenLogs"
-      @clear-cache="onClearCache"
-      @change-locale="onChangeLocale"
-      @data-changed="onDataChanged"
-      @open-agreement="onOpenAgreement"
-      @open-update="onOpenManualUpdate"
-    />
-    <AccountSettingsModal v-model:show="showAccountSettings" :account="selectedAccount" :busy="state.busy" @save="onUpdateAccount" />
-    <MultiLaunchModal
-      :show="showMultiLaunch"
-      :count="state.checkedIds.length"
-      :account-labels="checkedAccountLabels"
-      :config="state.config"
-      :busy="state.busy"
-      @close="showMultiLaunch = false"
-      @confirm="onConfirmMultiLaunch"
-    />
-    <PartialLaunchModal
-      v-model:show="partialState.show"
-      :failed="partialState.failed"
-      :ready-count="partialState.readyIds.length"
-      :busy="state.busy"
-      @confirm-skip="onConfirmPartial"
-    />
-    <DuplicateMergeModal
-      v-model:show="dupMergeState.show"
-      :new-account="dupMergeState.newAccount"
-      :duplicate-of="dupMergeState.duplicateOf"
-      :busy="state.busy"
-      @merge="onConfirmDupMerge"
-    />
-    <UpdateModal
-      :open="manualUpdateState.open"
-      :latest="manualUpdateState.latest"
-      :changelogs="manualUpdateState.changelogs"
-      :current-version="state.config?.app_version || ''"
-      :current-build="state.config?.app_build || 0"
-      :allow-dismiss="false"
-      @close="manualUpdateState.open = false"
-      @dismiss="manualUpdateState.open = false"
-    />
-    <ReleaseNotice
-      :config="state.config"
-      :enabled="Boolean(state.config && state.config.agreement_accepted !== false)"
-      @config-updated="onConfigUpdated"
-    />
-    <UserAgreementModal
-      :open="showAgreement"
-      :mandatory="agreementMandatory"
-      :submitting="agreementSubmitting"
-      @accept="onAcceptAgreement"
-      @decline="onDeclineAgreement"
-      @close="onCloseAgreement"
-    />
-  </ShellHost>
+    <template v-if="!windowZoomed">
+      <div
+        v-for="edge in resizeEdges"
+        :key="edge"
+        class="win-resize-edge"
+        :class="`edge-${edge}`"
+        @pointerdown="onResizeEdgeDown(edge, $event)"
+      />
+    </template>
+  </div>
 </template>
 
 <style scoped>
+.app-frame {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.app-body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
 .hint-overlay {
   position: fixed;
-  top: 14px;
+  top: 50px;
   left: 56px;
   right: 0;
   z-index: 45;
@@ -847,4 +1019,17 @@ onUnmounted(() => {
   pointer-events: auto;
   max-width: 640px;
 }
+
+.win-resize-edge {
+  position: fixed;
+  z-index: 900;
+}
+.win-resize-edge.edge-n { top: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+.win-resize-edge.edge-s { bottom: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+.win-resize-edge.edge-w { left: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+.win-resize-edge.edge-e { right: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+.win-resize-edge.edge-nw { top: 0; left: 0; width: 8px; height: 8px; cursor: nwse-resize; }
+.win-resize-edge.edge-ne { top: 0; right: 0; width: 8px; height: 8px; cursor: nesw-resize; }
+.win-resize-edge.edge-sw { bottom: 0; left: 0; width: 8px; height: 8px; cursor: nesw-resize; }
+.win-resize-edge.edge-se { bottom: 0; right: 0; width: 8px; height: 8px; cursor: nwse-resize; }
 </style>

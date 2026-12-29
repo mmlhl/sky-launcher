@@ -1,7 +1,7 @@
 <!-- @summary 与玄夜设计体系一致的全宽网络连接、登录代理配置与加速隧道视图 -->
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import { Globe } from "lucide-vue-next";
+import { Globe, Save, Shield } from "lucide-vue-next";
 import type { AppConfig, TunnelStatus } from "../api/client";
 import { useI18n } from "../i18n";
 
@@ -29,7 +29,7 @@ watch(
 </script>
 
 <template>
-  <div style="max-width: 720px">
+  <div style="max-width: 880px">
     <div class="dhead">
       <div>
         <p class="deyebrow">{{ t("nav.tunnel") }}</p>
@@ -65,11 +65,10 @@ watch(
 
     <!-- 自定义 OAuth 登录代理配置卡片 -->
     <div class="card-group" style="margin-top: 18px">
-      <h4 class="card-title">{{ t("settings.oauthProxy") }}</h4>
+      <h4 class="card-title"><Shield :size="14" /><span>{{ t("settings.oauthProxy") }}</span></h4>
       <div class="card">
         <div class="srow" style="flex-direction: column; align-items: stretch; gap: 10px">
           <div class="srow-meta">
-            <div class="srow-title">{{ t("settings.oauthProxy") }}</div>
             <div class="srow-desc">{{ t("settings.oauthProxyDesc") }}</div>
           </div>
           <div class="srow-ctrl" style="width: 100%">
@@ -85,7 +84,7 @@ watch(
               :disabled="busy"
               @click="emit('save-patch', { oauth_proxy: proxyDraft.trim() })"
             >
-              {{ t("actions.save") }}
+              <Save :size="13" /><span>{{ t("actions.save") }}</span>
             </button>
           </div>
         </div>
@@ -93,3 +92,11 @@ watch(
     </div>
   </div>
 </template>
+
+<style scoped>
+.card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+</style>

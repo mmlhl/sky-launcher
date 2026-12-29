@@ -32,6 +32,8 @@ body,
 #app {
   height: 100%;
   margin: 0;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 body {
@@ -42,15 +44,28 @@ body {
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
+  -webkit-user-select: none;
   user-select: none;
 }
 
 input,
 textarea,
 code,
-pre,
-.mono {
+pre {
+  -webkit-user-select: text;
   user-select: text;
+}
+
+header,
+button,
+.mhead,
+.mhead *,
+.dock-topbar,
+.dock-topbar *,
+.titlebar,
+.titlebar * {
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 ::-webkit-scrollbar {

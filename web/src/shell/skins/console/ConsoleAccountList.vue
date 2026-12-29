@@ -8,6 +8,7 @@ import { useI18n } from "../../../i18n";
 import { useAccountList, type AccountSection, type GroupMode, type SortMode } from "../../../composables/useAccountList";
 import { usePointerDrag } from "../../../composables/usePointerDrag";
 import { useMask } from "../../../composables/useMask";
+import ChannelIcon from "../../../components/ChannelIcon.vue";
 
 const props = defineProps<{ state: ShellState; width: number }>();
 const emit = defineEmits<{
@@ -198,10 +199,6 @@ onUnmounted(() => document.removeEventListener("click", closeSort));
       <button v-if="query" class="searchclear" @click="query = ''"><X /></button>
     </div>
     <div class="listcontext"><span>{{ listHint }}</span></div>
-    <div v-if="state.checkedIds.length" class="listselection">
-      <span>{{ t("accounts.selectedLine", { n: state.checkedIds.length }) }}</span>
-      <button @click="emit('set-checked', [])">{{ t("accounts.clearSelect") }}</button>
-    </div>
 
     <div ref="listScroll" class="rows">
       <!-- 置顶当前 Steam 账号（与国服同款两行结构） -->
@@ -220,15 +217,17 @@ onUnmounted(() => document.removeEventListener("click", closeSort));
         <span class="ltxt">
           <span class="l1">
             <b>{{ t("steam.currentAccount") }}</b>
-            <span class="chips"><span class="tagchip">Steam</span></span>
+            <span class="chips"><span class="tagchip steam-chip"><ChannelIcon channel="Steam" :size="14" tinted /><span>Steam</span></span></span>
           </span>
           <span class="l2">
             <span class="st">
               <em v-if="instanceMap.has('steam-current')" class="dot ok live" />
-              <em v-else-if="state.config?.steam_running" class="dot ok" />
+              <em v-else-if="state.config?.steam_running && state.config?.steam_logged_in" class="dot ok" />
+              <em v-else-if="state.config?.steam_running && !state.config?.steam_logged_in" class="dot warm" />
               <em v-else class="dot" />
               <span v-if="instanceMap.has('steam-current')" class="sv run">{{ t("accounts.runningBadge") }}</span>
-              <span v-else-if="state.config?.steam_running" class="sv">{{ t("steam.statusLoggedIn") }}</span>
+              <span v-else-if="state.config?.steam_running && state.config?.steam_logged_in" class="sv">{{ t("steam.statusLoggedIn") }}</span>
+              <span v-else-if="state.config?.steam_running && !state.config?.steam_logged_in" class="sv warm">{{ t("steam.statusRunningNoUser") }}</span>
               <span v-else class="sv">{{ t("steam.statusStopped") }}</span>
             </span>
           </span>
@@ -293,7 +292,12 @@ onUnmounted(() => document.removeEventListener("click", closeSort));
             <span class="ltxt">
               <span class="l1">
                 <b>{{ maskText(a.label) }}</b>
-                <span v-if="tagsOf(a, sec).length" class="chips">
+                <span v-if="a.matches_current_steam || tagsOf(a, sec).length" class="chips">
+                  <span
+                    v-if="a.matches_current_steam"
+                    class="tagchip steam-same"
+                    :title="t('steam.sameAsCurrentHint')"
+                  >{{ t("steam.sameAsCurrentBadge") }}</span>
                   <span v-for="tg in tagsOf(a, sec).slice(0, width < 330 ? 1 : 2)" :key="tg" class="tagchip">{{ tg }}</span>
                   <span v-if="tagsOf(a, sec).length > (width < 330 ? 1 : 2)" class="tagchip more">+{{ tagsOf(a, sec).length - (width < 330 ? 1 : 2) }}</span>
                 </span>
@@ -310,9 +314,12 @@ onUnmounted(() => document.removeEventListener("click", closeSort));
                   <span v-else class="sv exp">{{ t("accounts.tokenNeeded") }}</span>
                   <span
                     v-if="groupMode !== 'channel'"
+                    class="st-ch"
                     :title="bindingsTooltip(a)"
                   >
-                    · {{ a.channel }}<template v-if="authorizedCount(a) > 1"> +{{ authorizedCount(a) - 1 }}</template><template v-if="totalChannelsCount(a) > authorizedCount(a)"> ({{ authorizedCount(a) }}/{{ totalChannelsCount(a) }})</template>
+                    <span aria-hidden="true">·</span>
+                    <ChannelIcon :channel="a.channel" :size="12" />
+                    <span class="st-ch-name">{{ a.channel }}<template v-if="authorizedCount(a) > 1"> +{{ authorizedCount(a) - 1 }}</template><template v-if="totalChannelsCount(a) > authorizedCount(a)"> ({{ authorizedCount(a) }}/{{ totalChannelsCount(a) }})</template></span>
                   </span>
                 </span>
               </span>
@@ -325,3 +332,39 @@ onUnmounted(() => document.removeEventListener("click", closeSort));
     <button class="ladd" @click="emit('open-add')"><Plus />{{ t("actions.addAccount") }}</button>
   </div>
 </template>
+
+<style scoped>
+.lrow .sel {
+  opacity: 0.36;
+}
+
+.lrow:hover .sel,
+.lrow:focus-within .sel,
+.lrow .sel:checked {
+  opacity: 1;
+}
+
+.tagchip.steam-same {
+  background: color-mix(in srgb, var(--acc) 16%, transparent);
+  color: var(--acc-text);
+}
+
+.tagchip.steam-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.st-ch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.st-ch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+</style>

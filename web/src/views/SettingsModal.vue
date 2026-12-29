@@ -5,20 +5,27 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Cpu,
+  Database,
   Download,
   ExternalLink,
   FileText,
   FolderOpen,
+  Gamepad2,
   HardDrive,
+  Info,
+  Monitor,
   RefreshCw,
   RotateCcw,
   Search,
+  Shield,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
   Upload,
   X
 } from "lucide-vue-next";
+import AppLogo from "../components/AppLogo.vue";
 import {
   createLauncherShortcut,
   exportBackup,
@@ -73,27 +80,24 @@ const exporting = ref(false);
 const importing = ref(false);
 const creatingShortcut = ref(false);
 const resetting = ref(false);
-const proxyDraft = ref("");
 const minWDraft = ref(320);
 const minHDraft = ref(180);
 const mouseMinDraft = ref(10);
 const idleCpuDraft = ref(0);
 const idleTrimDraft = ref(0);
 
-// 打开弹层或配置刷新时同步登录代理、小窗最小尺寸与守护节能参数草稿
+// 打开弹层或配置刷新时同步小窗最小尺寸与守护节能参数草稿
 watch(
   () =>
     [
       props.show,
-      props.config?.oauth_proxy,
       props.config?.small_window_min_w,
       props.config?.small_window_min_h,
       props.config?.mouse_arbiter_min,
       props.config?.idle_cpu_cap,
       props.config?.idle_trim_sec
     ] as const,
-  ([, val, minW, minH, mouseMin, cpuCap, trimSec]) => {
-    proxyDraft.value = val || "";
+  ([, minW, minH, mouseMin, cpuCap, trimSec]) => {
     minWDraft.value = minW && minW > 0 ? minW : 320;
     minHDraft.value = minH && minH > 0 ? minH : 180;
     mouseMinDraft.value = mouseMin && mouseMin > 0 ? clampInt(mouseMin, 1, 60, 10) : 10;
@@ -490,7 +494,7 @@ const steamModeDesc = computed(() => {
         <main class="content-pane">
           <template v-if="activeTab === 'general'">
             <section class="card-group">
-              <h3 class="card-title">{{ t("settings.gameGroup") }}</h3>
+              <h3 class="card-title"><Gamepad2 :size="13" /><span>{{ t("settings.gameGroup") }}</span></h3>
               <div class="card">
                 <div class="srow srow-wrap">
                   <div class="srow-meta">
@@ -535,7 +539,7 @@ const steamModeDesc = computed(() => {
             </section>
 
             <section class="card-group">
-              <h3 class="card-title">{{ t("settings.strategyGroup") }}</h3>
+              <h3 class="card-title"><Cpu :size="13" /><span>{{ t("settings.strategyGroup") }}</span></h3>
               <div class="card">
                 <div class="srow srow-wrap">
                   <div class="srow-meta">
@@ -554,6 +558,41 @@ const steamModeDesc = computed(() => {
                         {{ t("settings.steamModeStubShort") }}
                       </button>
                     </div>
+                  </div>
+                </div>
+
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.steamGameLang") }}</div>
+                    <div class="srow-desc">
+                      {{ config?.steam_mode === "native" ? t("settings.steamGameLangNativeHint") : t("settings.steamGameLangDesc") }}
+                    </div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <select
+                      class="ctrl-sel"
+                      :disabled="config?.steam_mode === 'native'"
+                      :value="config?.steam_game_lang || ''"
+                      @change="(e) => emit('save-patch', { steam_game_lang: (e.target as HTMLSelectElement).value })"
+                    >
+                      <option value="">{{ t("settings.steamGameLangAuto") }}</option>
+                      <option value="schinese">简体中文</option>
+                      <option value="tchinese">繁體中文</option>
+                      <option value="english">English</option>
+                      <option value="japanese">日本語</option>
+                      <option value="koreana">한국어</option>
+                      <option value="french">Français</option>
+                      <option value="german">Deutsch</option>
+                      <option value="spanish">Español</option>
+                      <option value="latam">Español (Latinoamérica)</option>
+                      <option value="portuguese">Português</option>
+                      <option value="brazilian">Português (Brasil)</option>
+                      <option value="russian">Русский</option>
+                      <option value="italian">Italiano</option>
+                      <option value="indonesian">Bahasa Indonesia</option>
+                      <option value="vietnamese">Tiếng Việt</option>
+                      <option value="thai">ไทย</option>
+                    </select>
                   </div>
                 </div>
 
@@ -595,64 +634,50 @@ const steamModeDesc = computed(() => {
                   />
                 </div>
 
-                <div class="srow" style="flex-direction: column; align-items: stretch; gap: 10px">
-                  <div class="srow-meta">
-                    <div class="srow-title">{{ t("settings.oauthProxy") }}</div>
-                    <div class="srow-desc">{{ t("settings.oauthProxyDesc") }}</div>
-                  </div>
-                  <div class="srow-ctrl" style="width: 100%">
-                    <input
-                      v-model="proxyDraft"
-                      class="ctrl-inp"
-                      :placeholder="t('settings.oauthProxyPlaceholder')"
-                      @keyup.enter="emit('save-patch', { oauth_proxy: proxyDraft.trim() })"
-                    />
-                    <button
-                      type="button"
-                      class="ctrl-btn"
-                      :disabled="busy"
-                      @click="emit('save-patch', { oauth_proxy: proxyDraft.trim() })"
-                    >
-                      {{ t("actions.save") }}
-                    </button>
-                  </div>
-                </div>
-
                 <div class="srow srow-wrap">
                   <div class="srow-meta">
                     <div class="srow-title">{{ t("accounts.prefsSummary") }}</div>
                   </div>
-                  <div class="srow-ctrl">
-                    <select
-                      class="ctrl-sel"
-                      :value="config?.default_display_mode || ''"
-                      @change="(e) => emit('save-patch', { default_display_mode: (e.target as HTMLSelectElement).value })"
-                    >
-                      <option value="">{{ t("prefs.displayFollow") }}</option>
-                      <option value="window">{{ t("prefs.displayWindow") }}</option>
-                      <option value="fullscreen">{{ t("prefs.displayFullscreen") }}</option>
-                    </select>
-                    <select
-                      class="ctrl-sel"
-                      :value="config?.default_quality_mode || ''"
-                      @change="(e) => emit('save-patch', { default_quality_mode: (e.target as HTMLSelectElement).value })"
-                    >
-                      <option value="">{{ t("prefs.qualityFollow") }}</option>
-                      <option value="LowPower">{{ t("prefs.qualityLowPower") }}</option>
-                      <option value="Default">{{ t("prefs.qualityDefault") }}</option>
-                      <option value="High">{{ t("prefs.qualityHigh") }}</option>
-                      <option value="Presentation">{{ t("prefs.qualityPresentation") }}</option>
-                    </select>
-                    <select
-                      class="ctrl-sel"
-                      :value="config?.default_quality_fps || 0"
-                      @change="(e) => emit('save-patch', { default_quality_fps: Number((e.target as HTMLSelectElement).value) })"
-                    >
-                      <option :value="0">{{ t("prefs.qualityFollow") }}</option>
-                      <option :value="30">30 FPS</option>
-                      <option :value="60">60 FPS</option>
-                      <option :value="120">120 FPS</option>
-                    </select>
+                  <div class="srow-ctrl pref-fields">
+                    <label class="pref-field">
+                      <span>{{ t("prefs.displayMode") }}</span>
+                      <select
+                        class="ctrl-sel"
+                        :value="config?.default_display_mode || ''"
+                        @change="(e) => emit('save-patch', { default_display_mode: (e.target as HTMLSelectElement).value })"
+                      >
+                        <option value="">{{ t("prefs.displayFollow") }}</option>
+                        <option value="window">{{ t("prefs.displayWindow") }}</option>
+                        <option value="fullscreen">{{ t("prefs.displayFullscreen") }}</option>
+                      </select>
+                    </label>
+                    <label class="pref-field">
+                      <span>{{ t("prefs.qualityMode") }}</span>
+                      <select
+                        class="ctrl-sel"
+                        :value="config?.default_quality_mode || ''"
+                        @change="(e) => emit('save-patch', { default_quality_mode: (e.target as HTMLSelectElement).value })"
+                      >
+                        <option value="">{{ t("prefs.qualityFollow") }}</option>
+                        <option value="LowPower">{{ t("prefs.qualityLowPower") }}</option>
+                        <option value="Default">{{ t("prefs.qualityDefault") }}</option>
+                        <option value="HighQuality">{{ t("prefs.qualityHigh") }}</option>
+                        <option value="Presentation">{{ t("prefs.qualityPresentation") }}</option>
+                      </select>
+                    </label>
+                    <label class="pref-field">
+                      <span>{{ t("prefs.fpsLabel") }}</span>
+                      <select
+                        class="ctrl-sel"
+                        :value="config?.default_quality_fps || 0"
+                        @change="(e) => emit('save-patch', { default_quality_fps: Number((e.target as HTMLSelectElement).value) })"
+                      >
+                        <option :value="0">{{ t("prefs.qualityFollow") }}</option>
+                        <option :value="30">30 FPS</option>
+                        <option :value="60">60 FPS</option>
+                        <option :value="120">120 FPS</option>
+                      </select>
+                    </label>
                   </div>
                 </div>
 
@@ -826,6 +851,14 @@ const steamModeDesc = computed(() => {
                     </select>
                   </div>
                 </div>
+
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.oauthProxy") }}</div>
+                    <div class="srow-desc">{{ t("settings.oauthProxyMoved") }}</div>
+                  </div>
+                  <span v-if="config?.oauth_proxy" class="mono-pill ellipsis">{{ config.oauth_proxy }}</span>
+                </div>
               </div>
             </section>
           </template>
@@ -833,7 +866,7 @@ const steamModeDesc = computed(() => {
           <template v-else-if="activeTab === 'data'">
             <section class="card-group">
               <div class="card-head-row">
-                <h3 class="card-title">{{ t("storage.sectionTitle") }}</h3>
+                <h3 class="card-title"><Database :size="13" /><span>{{ t("storage.sectionTitle") }}</span></h3>
                 <button type="button" class="ctrl-btn sm-btn" :disabled="storageLoading" @click="loadStorageStats">
                   <RefreshCw :size="12" :class="{ spin: storageLoading }" /><span>{{ t("storage.refreshBtn") }}</span>
                 </button>
@@ -867,11 +900,11 @@ const steamModeDesc = computed(() => {
             </section>
 
             <section class="card-group">
-              <h3 class="card-title">{{ t("backup.sectionTitle") }}</h3>
+              <h3 class="card-title"><HardDrive :size="13" /><span>{{ t("backup.sectionTitle") }}</span></h3>
               <div class="card">
                 <div class="srow srow-wrap">
                   <div class="srow-meta">
-                    <div class="srow-title">{{ t("backup.sectionTitle") }}</div>
+                    <div class="srow-title">{{ t("backup.cardTitle") }}</div>
                     <div class="srow-desc">{{ t("backup.desc") }}</div>
                   </div>
                   <div class="srow-ctrl">
@@ -890,7 +923,7 @@ const steamModeDesc = computed(() => {
             </section>
 
             <section class="card-group">
-              <h3 class="card-title">{{ t("settings.dataGroup") }}</h3>
+              <h3 class="card-title"><Monitor :size="13" /><span>{{ t("settings.dataGroup") }}</span></h3>
               <div class="card">
                 <div class="srow">
                   <div class="srow-meta"><div class="srow-title">{{ t("steam.localStatus") }}</div></div>
@@ -924,7 +957,7 @@ const steamModeDesc = computed(() => {
             </section>
 
             <section class="card-group">
-              <h3 class="card-title">{{ t("settings.dangerGroup") }}</h3>
+              <h3 class="card-title"><AlertTriangle :size="13" /><span>{{ t("settings.dangerGroup") }}</span></h3>
               <div class="card card-danger">
                 <div class="srow">
                   <div class="srow-meta">
@@ -969,15 +1002,18 @@ const steamModeDesc = computed(() => {
 
           <template v-else>
             <section class="card-group">
-              <h3 class="card-title">{{ t("about.versionTitle") }}</h3>
+              <h3 class="card-title"><Info :size="13" /><span>{{ t("about.versionTitle") }}</span></h3>
               <div class="card">
                 <div class="srow srow-wrap">
-                  <div class="srow-meta">
-                    <div class="srow-title">
-                      <span>Sky Launcher v{{ displayVersion }}</span>
-                      <span v-if="isDevBuild" class="pill prov-dev">{{ t("about.devBadge") }}</span>
+                  <div class="about-brand">
+                    <AppLogo :size="32" variant="badge" />
+                    <div class="srow-meta">
+                      <div class="srow-title">
+                        <span>Sky Launcher v{{ displayVersion }}</span>
+                        <span v-if="isDevBuild" class="pill prov-dev">{{ t("about.devBadge") }}</span>
+                      </div>
+                      <div class="srow-desc">{{ t("about.versionLabel") }}: v{{ displayVersion }}</div>
                     </div>
-                    <div class="srow-desc">{{ t("about.versionLabel") }}: v{{ displayVersion }}</div>
                   </div>
                   <div class="srow-ctrl">
                     <button
@@ -1008,12 +1044,12 @@ const steamModeDesc = computed(() => {
 
             <section class="card-group">
               <div class="card-head-row">
-                <h3 class="card-title">{{ t("about.provenanceTitle") }}</h3>
+                <h3 class="card-title"><Shield :size="13" /><span>{{ t("about.provenanceTitle") }}</span></h3>
               </div>
               <div class="card">
                 <div class="srow srow-wrap">
                   <div class="srow-meta">
-                    <div class="srow-title">
+                    <div class="srow-title prov-title">
                       <span class="pill" :class="provenanceBadgeClass">{{ provenanceStatusLabel }}</span>
                       <span v-if="provenanceView?.provenance?.summary" class="prov-summary">
                         {{ provenanceView.provenance.summary }}
@@ -1085,7 +1121,7 @@ const steamModeDesc = computed(() => {
             </section>
 
             <section class="card-group">
-              <h3 class="card-title">{{ t("about.linksTitle") }}</h3>
+              <h3 class="card-title"><ExternalLink :size="13" /><span>{{ t("about.linksTitle") }}</span></h3>
               <div class="card">
                 <div class="srow srow-wrap">
                   <div class="srow-meta">
@@ -1123,6 +1159,20 @@ const steamModeDesc = computed(() => {
 </template>
 
 <style scoped>
+.card-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.about-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+}
+
 .dim-field {
   display: inline-flex;
   align-items: center;
@@ -1139,6 +1189,26 @@ const steamModeDesc = computed(() => {
 .dim-sep {
   color: var(--faint);
   font-size: 12px;
+}
+
+.pref-fields {
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.pref-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.prov-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .card-head-row {

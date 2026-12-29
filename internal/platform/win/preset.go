@@ -340,14 +340,14 @@ func SolvePreset(preset string, keys []string, w, h float64, c Chrome, primaryKe
 		return PresetResult{Preset: preset, Items: nil, Top: 0, Right: 0, CenterCols: 1}, nil
 	}
 
-	primarySet := make(map[string]bool, len(primaryKeys))
-	for _, k := range primaryKeys {
-		primarySet[k] = true
+	keySet := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		keySet[k] = true
 	}
 	main := keys[0]
-	for _, k := range keys {
-		if primarySet[k] {
-			main = k
+	for _, pk := range primaryKeys {
+		if keySet[pk] {
+			main = pk
 			break
 		}
 	}
@@ -369,11 +369,20 @@ func SolvePreset(preset string, keys []string, w, h float64, c Chrome, primaryKe
 		// 两个主位并排；辅窗按 planAuto(centerCols=2) 分给顶栏 / 右栏
 		var second string
 		hasSecond := false
-		for _, k := range keys {
-			if k != main {
-				second = k
+		for _, pk := range primaryKeys {
+			if pk != main && keySet[pk] {
+				second = pk
 				hasSecond = true
 				break
+			}
+		}
+		if !hasSecond {
+			for _, k := range keys {
+				if k != main {
+					second = k
+					hasSecond = true
+					break
+				}
 			}
 		}
 		centerList = []string{main}
