@@ -196,6 +196,7 @@ type DockConfigPatch struct {
 	HasLayoutJSON bool
 	AutoSwapFocus *bool
 	PrimaryKeys   *[]string
+	AccountIDs    *[]string
 	HasRect       bool
 	X             int
 	Y             int
@@ -253,6 +254,42 @@ func (s *Store) UpdateDockConfig(groupID, dockID string, patch DockConfigPatch) 
 			if patch.PrimaryKeys != nil {
 				list[gi].Docks[di].PrimaryKeys = dedupeNonEmptyStrings(*patch.PrimaryKeys)
 			}
+			if patch.AccountIDs != nil {
+				nextAccs := dedupeNonEmptyStrings(*patch.AccountIDs)
+				list[gi].Docks[di].AccountIDs = nextAccs
+				// 合并容器后，从同组其它容器中摘除已迁入当前容器的账号，并清理因此变空的旧容器。
+				moved := make(map[string]bool, len(nextAccs))
+				for _, id := range nextAccs {
+					moved[id] = true
+				}
+				filtered := make([]DockContainer, 0, len(list[gi].Docks))
+				for oi := range list[gi].Docks {
+					if oi == di {
+						filtered = append(filtered, list[gi].Docks[oi])
+						continue
+					}
+					other := list[gi].Docks[oi]
+					kept := make([]string, 0, len(other.AccountIDs))
+					for _, id := range other.AccountIDs {
+						if !moved[id] {
+							kept = append(kept, id)
+						}
+					}
+					if len(kept) == 0 {
+						continue
+					}
+					other.AccountIDs = kept
+					filtered = append(filtered, other)
+				}
+				list[gi].Docks = filtered
+				// 更新 di 指向当前容器以便下方继续写入坐标。
+				for ni := range list[gi].Docks {
+					if list[gi].Docks[ni].ID == dockID {
+						di = ni
+						break
+					}
+				}
+			}
 			if patch.HasRect && patch.W >= 320 && patch.H >= 240 {
 				list[gi].Docks[di].Monitor = DockMonitorCustom
 				list[gi].Docks[di].X = patch.X
@@ -267,6 +304,38 @@ func (s *Store) UpdateDockConfig(groupID, dockID string, patch DockConfigPatch) 
 			return list[gi], nil
 		}
 		return LaunchGroup{}, fmt.Errorf("未找到启动组 %s 下的容器: %s", groupID, dockID)
+	}
+	return LaunchGroup{}, fmt.Errorf("未找到启动组: %s", groupID)
+}
+
+// ReplaceGroupDocks 整体替换指定启动组的停靠容器列表（用于拆出分窗或合并容器后保存整组容器布局与位置）。
+func (s *Store) ReplaceGroupDocks(groupID string, docks []DockContainer) (LaunchGroup, error) {
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return LaunchGroup{}, errors.New("启动组 ID 不能为空")
+	}
+	normDocks, err := normalizeDockContainers(docks)
+	if err != nil {
+		return LaunchGroup{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	list, err := s.readGroupsLocked()
+	if err != nil {
+		return LaunchGroup{}, err
+	}
+	for gi := range list {
+		if list[gi].ID != groupID {
+			continue
+		}
+		list[gi].Docks = normDocks
+		list[gi].UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
+		if err := s.writeGroupsLocked(list); err != nil {
+			return LaunchGroup{}, err
+		}
+		return list[gi], nil
 	}
 	return LaunchGroup{}, fmt.Errorf("未找到启动组: %s", groupID)
 }

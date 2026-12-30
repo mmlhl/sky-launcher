@@ -10,48 +10,48 @@ import (
 
 // Hooks 定义控制面路由所需注入的业务回调（零反向依赖 core）。
 type Hooks struct {
-	Health            func() string
-	TunnelStatus      func(ctx context.Context) (any, error)
-	Locales           func() []string
-	GetConfig         func() (any, error)
-	SaveConfig        func(raw json.RawMessage) (any, error)
-	DetectGame        func() (any, error)
-	ListAccounts      func() (any, error)
-	AddAccount        func(ctx context.Context, channel string) (any, error)
-	BindChannel       func(ctx context.Context, id, channel string) (any, error)
-	SyncAccountLinks  func(ctx context.Context, id string) (any, error)
-	SetPrimaryChannel func(id, channel string) (any, error)
-	RemoveBinding     func(id, channel string) (any, error)
-	MergeAccounts     func(targetID, sourceID string) (any, error)
-	UpdateAccount     func(id string, raw json.RawMessage) (any, error)
-	ReorderAccounts   func(ids []string) (any, error)
-	DeleteAccount     func(id string) error
-	LoginAccount       func(ctx context.Context, id, channel string, silent bool) error
-	AuthCapabilities   func() any
-	StartProtocolAuth   func(ctx context.Context, raw json.RawMessage) (any, error)
-	PollProtocolAuth    func(ctx context.Context, sessionID string) (any, error)
-	SubmitProtocolGuard func(ctx context.Context, raw json.RawMessage) (any, error)
-	CancelProtocolAuth  func(sessionID string)
-	ListInstances     func() any
-	Launch            func(ctx context.Context, raw json.RawMessage) (any, error)
-	StopInstance      func(ctx context.Context, id string) error
-	Arrange             func(raw json.RawMessage) (any, error)
-	PlanLayout          func(raw json.RawMessage) (any, error)
-	ToggleWall          func() (bool, error)
-	WallStatus          func() bool
-	ListMonitors        func() any
-	CaptureRunningRects func() (any, error)
-	ListGroups          func() (any, error)
-	SaveGroup           func(raw json.RawMessage) (any, error)
-	DeleteGroup         func(id string) error
-	LaunchGroup         func(ctx context.Context, id string, skipFailed bool) (any, error)
-	UpdateDockLayout    func(groupID, dockID string, raw json.RawMessage) (any, error)
-	GetDockState        func(dockID string) (any, error)
-	SaveDockState       func(raw json.RawMessage) (any, error)
-	DetachDockSlot      func(raw json.RawMessage) (any, error)
-	MergeDock           func(raw json.RawMessage) (any, error)
-	CloseDockGame       func(ctx context.Context, raw json.RawMessage) (any, error)
-	CloseDockState      func(ctx context.Context, raw json.RawMessage) error
+	Health                 func() string
+	TunnelStatus           func(ctx context.Context) (any, error)
+	Locales                func() []string
+	GetConfig              func() (any, error)
+	SaveConfig             func(raw json.RawMessage) (any, error)
+	DetectGame             func() (any, error)
+	ListAccounts           func() (any, error)
+	AddAccount             func(ctx context.Context, channel string) (any, error)
+	BindChannel            func(ctx context.Context, id, channel string) (any, error)
+	SyncAccountLinks       func(ctx context.Context, id string) (any, error)
+	SetPrimaryChannel      func(id, channel string) (any, error)
+	RemoveBinding          func(id, channel string) (any, error)
+	MergeAccounts          func(targetID, sourceID string) (any, error)
+	UpdateAccount          func(id string, raw json.RawMessage) (any, error)
+	ReorderAccounts        func(ids []string) (any, error)
+	DeleteAccount          func(id string) error
+	LoginAccount           func(ctx context.Context, id, channel string, silent bool) error
+	AuthCapabilities       func() any
+	StartProtocolAuth      func(ctx context.Context, raw json.RawMessage) (any, error)
+	PollProtocolAuth       func(ctx context.Context, sessionID string) (any, error)
+	SubmitProtocolGuard    func(ctx context.Context, raw json.RawMessage) (any, error)
+	CancelProtocolAuth     func(sessionID string)
+	ListInstances          func() any
+	Launch                 func(ctx context.Context, raw json.RawMessage) (any, error)
+	StopInstance           func(ctx context.Context, id string) error
+	Arrange                func(raw json.RawMessage) (any, error)
+	PlanLayout             func(raw json.RawMessage) (any, error)
+	ToggleWall             func() (bool, error)
+	WallStatus             func() bool
+	ListMonitors           func() any
+	CaptureRunningRects    func() (any, error)
+	ListGroups             func() (any, error)
+	SaveGroup              func(raw json.RawMessage) (any, error)
+	DeleteGroup            func(id string) error
+	LaunchGroup            func(ctx context.Context, id string, skipFailed bool) (any, error)
+	UpdateDockLayout       func(groupID, dockID string, raw json.RawMessage) (any, error)
+	GetDockState           func(dockID string) (any, error)
+	SaveDockState          func(raw json.RawMessage) (any, error)
+	DetachDockSlot         func(raw json.RawMessage) (any, error)
+	MergeDock              func(raw json.RawMessage) (any, error)
+	CloseDockGame          func(ctx context.Context, raw json.RawMessage) (any, error)
+	CloseDockState         func(ctx context.Context, raw json.RawMessage) error
 	PickFolder             func(title string) (string, error)
 	OpenLogs               func() error
 	ClearCache             func() error
@@ -62,6 +62,8 @@ type Hooks struct {
 	CreateAccountShortcut  func(accountID string) (any, error)
 	CreateGroupShortcut    func(groupID string) (any, error)
 	CreateLauncherShortcut func() (any, error)
+	GetInstallStatus       func() any
+	UpdateInstallMode      func(raw json.RawMessage) (any, error)
 	AcceptAgreement        func() (any, error)
 	QuitApp                func()
 	FocusWindow            func()
@@ -152,6 +154,8 @@ func NewHandler(hooks Hooks) http.Handler {
 	mux.HandleFunc("POST /api/shortcuts/account", handleCreateAccountShortcut(hooks))
 	mux.HandleFunc("POST /api/shortcuts/group", handleCreateGroupShortcut(hooks))
 	mux.HandleFunc("POST /api/shortcuts/launcher", handleCreateLauncherShortcut(hooks))
+	mux.HandleFunc("GET /api/install/status", handleGetInstallStatus(hooks))
+	mux.HandleFunc("POST /api/install/mode", handleUpdateInstallMode(hooks))
 
 	mux.HandleFunc("POST /api/window/drag", handleWindowDrag(hooks))
 	mux.HandleFunc("POST /api/window/resize", handleWindowResize(hooks))

@@ -351,7 +351,13 @@ export function handleMockPhase2Request(
   }
 
   if (path === "/api/dock/save" && method === "POST") {
-    const req = (body || {}) as DockSavePayload;
+    const req = (body || {}) as DockSavePayload & {
+      has_rect?: boolean;
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
+    };
     for (const grp of mockGroups) {
       if (req.group_id && grp.id !== req.group_id) continue;
       const dock = (grp.docks || []).find((d) => d.id === req.dock_id);
@@ -360,6 +366,13 @@ export function handleMockPhase2Request(
         dock.auto_swap_focus = req.auto_swap_focus;
         dock.primary_keys = [...(req.primary_keys || [])];
         dock.layout_json = req.layout_json || "";
+        if (req.has_rect && req.w && req.h && req.w >= 320 && req.h >= 240) {
+          dock.monitor = "custom";
+          dock.x = req.x ?? dock.x;
+          dock.y = req.y ?? dock.y;
+          dock.w = req.w;
+          dock.h = req.h;
+        }
         grp.updated_at = nowStr();
         return { handled: true, data: buildMockDockState(dock.id, ctx) };
       }

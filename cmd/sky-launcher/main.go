@@ -48,6 +48,7 @@ func main() {
 	launchAccount := flag.String("launch-account", "", "快捷启动指定账号 ID")
 	launchAlias := flag.String("launch", "", "快捷启动指定账号 ID（别名）")
 	launchGroup := flag.String("launch-group", "", "快捷启动指定启动组 ID")
+	noInstall := flag.Bool("no-install", false, "本次跳过固定目录安装与版本冲突检查，直接原地运行")
 	versionJSON := flag.Bool("version-json", false, "以 JSON 输出当前版本与离线溯源信息后退出")
 	headless := flag.Bool("headless", false, "仅启动本地 HTTP 服务而不打开桌面窗口")
 	listenAddr := flag.String("listen", "127.0.0.1:0", "本地控制面 HTTP 监听地址")
@@ -117,11 +118,20 @@ func main() {
 	}
 
 	if !*headless {
-		if core.TryForwardToRunningInstance(core.DefaultDataDir(), targetLaunchAccount, targetLaunchGroup) {
+		dataDir := core.DefaultDataDir()
+		isShortcutLaunch := targetLaunchAccount != "" || targetLaunchGroup != ""
+		// 仅当快捷方式启动、显式跳过安装，或未检测到外部与固定目录不同版本时，优先转发/唤醒已有运行实例；
+		// 否则先进入 EnsureManagedInstall 弹出版本差异确认，避免双击新版被旧托盘实例静默吞掉。
+		if isShortcutLaunch || *noInstall || !core.HasDifferentManagedVersion(dataDir, os.Args[1:]) {
+			if core.TryForwardToRunningInstance(dataDir, targetLaunchAccount, targetLaunchGroup) {
+				return
+			}
+		}
+		if !*noInstall && core.EnsureManagedInstall(dataDir, os.Args[1:], isShortcutLaunch) {
 			return
 		}
 		if !win.TryAcquireSingleInstance(`Local\SkyLauncher_SingleInstance`) {
-			if !core.TryForwardToRunningInstance(core.DefaultDataDir(), targetLaunchAccount, targetLaunchGroup) {
+			if !core.TryForwardToRunningInstance(dataDir, targetLaunchAccount, targetLaunchGroup) {
 				_ = win.FocusWindowByTitle(windowTitle)
 			}
 			return
@@ -251,9 +261,9 @@ func main() {
 
 func buildUIHandler(svc *core.Service, tun tunnel.Provider, onAgreementAccepted func()) http.Handler {
 	return ui.NewHandler(ui.Hooks{
-		Health:        func() string { return "ok" },
-		TunnelStatus:  func(c context.Context) (any, error) { return tun.Health(c), nil },
-		Locales:       i18n.SupportedLocales,
+		Health:            func() string { return "ok" },
+		TunnelStatus:      func(c context.Context) (any, error) { return tun.Health(c), nil },
+		Locales:           i18n.SupportedLocales,
 		GetConfig:         func() (any, error) { return svc.GetConfigView() },
 		DetectGame:        func() (any, error) { return svc.DetectGameDirView() },
 		ListAccounts:      func() (any, error) { return svc.ListAccounts() },
@@ -284,11 +294,11 @@ func buildUIHandler(svc *core.Service, tun tunnel.Provider, onAgreementAccepted 
 			return svc.SubmitProtocolGuardCode(c, req)
 		},
 		CancelProtocolAuth: svc.CancelProtocolAuth,
-		ListInstances: func() any { return svc.ListInstances() },
-		StopInstance:  svc.StopInstance,
-		PickFolder:    svc.PickFolder,
-		OpenLogs:      svc.OpenLogs,
-		ClearCache:    svc.ClearCache,
+		ListInstances:      func() any { return svc.ListInstances() },
+		StopInstance:       svc.StopInstance,
+		PickFolder:         svc.PickFolder,
+		OpenLogs:           svc.OpenLogs,
+		ClearCache:         svc.ClearCache,
 		ReorderAccounts: func(ids []string) (any, error) {
 			return svc.ReorderAccounts(ids)
 		},
@@ -359,6 +369,14 @@ func buildUIHandler(svc *core.Service, tun tunnel.Provider, onAgreementAccepted 
 		CreateAccountShortcut:  func(id string) (any, error) { return svc.CreateAccountShortcut(id) },
 		CreateGroupShortcut:    func(id string) (any, error) { return svc.CreateGroupShortcut(id) },
 		CreateLauncherShortcut: func() (any, error) { return svc.CreateLauncherShortcut() },
+		GetInstallStatus:       func() any { return svc.GetInstallStatus() },
+		UpdateInstallMode: func(raw json.RawMessage) (any, error) {
+			var req core.InstallModeUpdateRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+			return svc.UpdateInstallMode(req)
+		},
 		AcceptAgreement: func() (any, error) {
 			view, err := svc.AcceptAgreement()
 			if err == nil && onAgreementAccepted != nil {
@@ -413,11 +431,11 @@ func buildUIHandler(svc *core.Service, tun tunnel.Provider, onAgreementAccepted 
 		CancelReleaseDownload: svc.CancelReleaseDownload,
 		ApplyReleaseUpdate:    svc.ApplyReleaseUpdate,
 		OpenExternalURL:       svc.OpenExternalURL,
-		ToggleWall:          svc.ToggleWall,
-		WallStatus:          svc.WallOpen,
-		ListMonitors:        func() any { return svc.ListMonitors() },
-		CaptureRunningRects: func() (any, error) { return svc.CaptureRunningRects() },
-		ListGroups:          func() (any, error) { return svc.ListGroups() },
+		ToggleWall:            svc.ToggleWall,
+		WallStatus:            svc.WallOpen,
+		ListMonitors:          func() any { return svc.ListMonitors() },
+		CaptureRunningRects:   func() (any, error) { return svc.CaptureRunningRects() },
+		ListGroups:            func() (any, error) { return svc.ListGroups() },
 		SaveGroup: func(raw json.RawMessage) (any, error) {
 			var g core.LaunchGroup
 			if err := json.Unmarshal(raw, &g); err != nil {
@@ -450,6 +468,7 @@ func buildUIHandler(svc *core.Service, tun tunnel.Provider, onAgreementAccepted 
 				LayoutJSON    *string   `json:"layout_json"`
 				AutoSwapFocus *bool     `json:"auto_swap_focus"`
 				PrimaryKeys   *[]string `json:"primary_keys"`
+				Persist       *bool     `json:"persist"`
 				Action        string    `json:"action"`
 				AccountID     string    `json:"account_id"`
 				TargetDockID  string    `json:"target_dock_id"`
@@ -477,6 +496,7 @@ func buildUIHandler(svc *core.Service, tun tunnel.Provider, onAgreementAccepted 
 					LayoutJSON:    req.LayoutJSON,
 					AutoSwapFocus: req.AutoSwapFocus,
 					PrimaryKeys:   req.PrimaryKeys,
+					Persist:       req.Persist,
 					HasRect:       hasRect,
 					X:             req.X,
 					Y:             req.Y,

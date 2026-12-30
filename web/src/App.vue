@@ -25,7 +25,9 @@ import {
   apiPatch,
   apiPost,
   apiPut,
+  createLauncherShortcut,
   getAuthCapabilities,
+  getInstallStatus,
   quitApp,
   windowResize,
   type Account,
@@ -36,6 +38,7 @@ import {
   type AuthChannelCapability,
   type AuthRouteKind,
   type DuplicateRef,
+  type InstallStatusView,
   type LaunchFailure,
   type LaunchGroup,
   type LaunchOptions,
@@ -69,6 +72,8 @@ const protocolQrState = ref<{
   intent: "add"
 });
 const showSettings = ref(false);
+const settingsInitialTab = ref<"general" | "data" | "about">("general");
+const installStatus = ref<InstallStatusView | null>(null);
 const showAccountSettings = ref(false);
 const showMultiLaunch = ref(false);
 const showAgreement = ref(false);
@@ -150,14 +155,15 @@ function canStopInstance(inst: RunningInstance): boolean {
 
 async function refreshAll() {
   try {
-    const [h, cfg, tun, accs, insts, wall, caps] = await Promise.all([
+    const [h, cfg, tun, accs, insts, wall, caps, instStat] = await Promise.all([
       apiGet<{ status: string }>("/api/health"),
       apiGet<AppConfig>("/api/config"),
       apiGet<TunnelStatus>("/api/tunnel/status"),
       apiGet<Account[]>("/api/accounts"),
       apiGet<RunningInstance[]>("/api/instances"),
       apiGet<WallStatus>("/api/wall/status").catch(() => ({ open: false })),
-      getAuthCapabilities().catch(() => ({ channels: [] }))
+      getAuthCapabilities().catch(() => ({ channels: [] })),
+      getInstallStatus().catch(() => null)
     ]);
     state.health = h.status;
     state.config = cfg;
@@ -166,6 +172,7 @@ async function refreshAll() {
     state.instances = insts;
     wallOpen.value = Boolean(wall?.open);
     authCapabilities.value = caps?.channels || [];
+    if (instStat) installStatus.value = instStat;
     nowMs.value = Date.now();
     syncRuntimeTimers();
     state.railWidth = cfg.rail_width || 264;
@@ -673,6 +680,25 @@ const hintItems = computed<HintBannerItem[]>(() => {
       actionKey: "open-settings"
     });
   }
+  const inst = installStatus.value;
+  if (inst?.launcher_shortcut_exists && inst.launcher_shortcut_stale) {
+    items.push({
+      id: "shortcut-stale",
+      tone: "warn",
+      message: t("hints.shortcutStale"),
+      actionLabel: t("hints.shortcutStaleAction"),
+      actionKey: "update-launcher-shortcut"
+    });
+  }
+  if (inst && !inst.is_dev_build && !inst.is_managed && inst.in_volatile_dir) {
+    items.push({
+      id: "volatile-dir",
+      tone: "info",
+      message: t("hints.volatileDir"),
+      actionLabel: t("hints.volatileDirAction"),
+      actionKey: "open-settings-data"
+    });
+  }
   if (state.accounts.length === 0) {
     items.push({
       id: "no-accounts",
@@ -717,11 +743,28 @@ const hintItems = computed<HintBannerItem[]>(() => {
   return items;
 });
 
+function openSettingsModal(tab: "general" | "data" | "about" = "general") {
+  settingsInitialTab.value = tab;
+  showSettings.value = true;
+}
+
+function onInstallStatusChanged(status: InstallStatusView) {
+  installStatus.value = status;
+}
+
 function onHintAction(arg: HintBannerItem | string, maybePayload?: string) {
   const actionKey = typeof arg === "string" ? arg : arg.actionKey;
   const payload = typeof arg === "string" ? maybePayload : arg.payload;
   if (actionKey === "open-settings") {
-    showSettings.value = true;
+    openSettingsModal("general");
+  } else if (actionKey === "open-settings-data") {
+    openSettingsModal("data");
+  } else if (actionKey === "update-launcher-shortcut") {
+    void runAction(async () => {
+      await createLauncherShortcut();
+      const next = await getInstallStatus().catch(() => null);
+      if (next) installStatus.value = next;
+    }, t("install.shortcutUpdatedOk"));
   } else if (actionKey === "add-account") {
     addModalMode.value = "add";
     showAdd.value = true;
@@ -860,7 +903,7 @@ onUnmounted(() => {
         @toggle-check="toggleCheck"
         @set-checked="(ids: string[]) => (state.checkedIds = ids)"
         @open-add="addModalMode = 'add'; showAdd = true"
-        @open-settings="showSettings = true"
+        @open-settings="openSettingsModal('general')"
         @launch-batch="onLaunchBatch"
         @stop-batch="onStopBatch"
         @delete-batch="onDeleteBatch"
@@ -889,7 +932,7 @@ onUnmounted(() => {
           @stop="onStop"
           @delete="onDelete"
           @open-settings="showAccountSettings = true"
-          @open-app-settings="showSettings = true"
+          @open-app-settings="openSettingsModal('general')"
           @open-bind="addModalMode = 'bind'; showAdd = true"
           @sync-links="onSyncLinks"
           @authorize-linked="onAuthorizeLinked"
@@ -935,6 +978,7 @@ onUnmounted(() => {
           v-model:show="showSettings"
           :config="state.config"
           :busy="state.busy"
+          :initial-tab="settingsInitialTab"
           @save-patch="onSavePatch"
           @detect="onDetect"
           @pick-folder="onPickFolder"
@@ -944,6 +988,7 @@ onUnmounted(() => {
           @data-changed="onDataChanged"
           @open-agreement="onOpenAgreement"
           @open-update="onOpenManualUpdate"
+          @install-status-changed="onInstallStatusChanged"
         />
         <AccountSettingsModal v-model:show="showAccountSettings" :account="selectedAccount" :busy="state.busy" @save="onUpdateAccount" />
         <MultiLaunchModal

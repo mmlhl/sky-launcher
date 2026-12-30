@@ -5,6 +5,7 @@ import { RefreshCw, Star } from "lucide-vue-next";
 import type { DockContainer, MonitorInfo } from "../api/client";
 import { useI18n } from "../i18n";
 import { DOCK_CHROME, DEFAULT_TARGET, solvePreset } from "../dock/presetMath";
+import { computeSavedLayoutPreviewRects, shouldRestoreSavedLayout } from "../dock/savedLayout";
 
 const props = defineProps<{
   monitors: MonitorInfo[];
@@ -101,6 +102,21 @@ function presetLabel(preset: string): string {
 function dockSlotPreview(d: DockContainer) {
   if (d.account_ids.length === 0) return [];
   const rect = effectiveDockRect(d);
+  const restored = shouldRestoreSavedLayout(d.preset, d.layout_json, d.account_ids);
+  if (restored) {
+    const items = computeSavedLayoutPreviewRects(restored, rect.w, rect.h, DOCK_CHROME);
+    return items.map((item) => ({
+      key: item.key,
+      label: props.labelForAccount(item.key),
+      isPrimary: restored.base_preset !== "grid" && item.zone === "center",
+      style: {
+        left: `${(item.x / rect.w) * 100}%`,
+        top: `${(item.y / rect.h) * 100}%`,
+        width: `${(item.w / rect.w) * 100}%`,
+        height: `${(item.h / rect.h) * 100}%`
+      }
+    }));
+  }
   const preset = d.preset === "custom" ? "auto" : d.preset;
   const res = solvePreset(preset, d.account_ids, rect.w, rect.h, DOCK_CHROME, d.primary_keys || [], DEFAULT_TARGET);
   return res.items.map((item) => ({

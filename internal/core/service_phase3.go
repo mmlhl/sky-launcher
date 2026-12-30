@@ -68,7 +68,7 @@ func (s *Service) CreateAccountShortcut(accountID string) (ShortcutResult, error
 	}
 	fileName := "Sky - " + safeName + ".lnk"
 	args := fmt.Sprintf("--launch-account %q", accountID)
-	return createDesktopShortcut(fileName, args)
+	return s.createDesktopShortcut(fileName, args)
 }
 
 // CreateGroupShortcut 为指定启动组在桌面创建一键多开快捷方式。
@@ -86,15 +86,23 @@ func (s *Service) CreateGroupShortcut(groupID string) (ShortcutResult, error) {
 	}
 	fileName := "Sky - " + safeName + ".lnk"
 	args := fmt.Sprintf("--launch-group %q", g.ID)
-	return createDesktopShortcut(fileName, args)
+	return s.createDesktopShortcut(fileName, args)
 }
 
 // CreateLauncherShortcut 在桌面创建 Sky Launcher 主程序快捷方式。
 func (s *Service) CreateLauncherShortcut() (ShortcutResult, error) {
-	return createDesktopShortcut("Sky Launcher.lnk", "")
+	return s.createDesktopShortcut("Sky Launcher.lnk", "")
 }
 
-func createDesktopShortcut(fileName, args string) (ShortcutResult, error) {
+func (s *Service) createDesktopShortcut(fileName, args string) (ShortcutResult, error) {
+	exePath, err := s.resolveShortcutTargetExe()
+	if err != nil {
+		return ShortcutResult{}, err
+	}
+	return createDesktopShortcutForExe(fileName, args, exePath)
+}
+
+func createDesktopShortcutForExe(fileName, args, exePath string) (ShortcutResult, error) {
 	desktopDir, err := win.DesktopDir()
 	if err != nil || strings.TrimSpace(desktopDir) == "" {
 		if err == nil {
@@ -102,9 +110,12 @@ func createDesktopShortcut(fileName, args string) (ShortcutResult, error) {
 		}
 		return ShortcutResult{}, err
 	}
-	exePath, err := os.Executable()
-	if err != nil {
-		return ShortcutResult{}, fmt.Errorf("获取程序路径失败: %w", err)
+	if strings.TrimSpace(exePath) == "" {
+		var exeErr error
+		exePath, exeErr = os.Executable()
+		if exeErr != nil {
+			return ShortcutResult{}, fmt.Errorf("获取程序路径失败: %w", exeErr)
+		}
 	}
 	lnkPath := filepath.Join(desktopDir, fileName)
 	if err := win.CreateShortcut(win.ShortcutOptions{

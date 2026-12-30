@@ -30,6 +30,14 @@ import ToastHost from "../components/ToastHost.vue";
 import AppLogo from "../components/AppLogo.vue";
 import DockSlotCard from "./DockSlotCard.vue";
 import { DOCK_CHROME, DEFAULT_TARGET, isValidPresetId, solvePreset } from "./presetMath";
+import {
+  cloneDockZones,
+  parseSavedLayout,
+  reconcileZones,
+  shouldRestoreSavedLayout,
+  swapPrimaryInZones,
+  type DockZones
+} from "./savedLayout";
 
 interface DockSlotSyncPayload {
   account_id: string;
@@ -45,9 +53,13 @@ interface DockSlotSyncPayload {
 }
 
 interface LayoutBaseline {
+  preset: string;
+  basePreset: string;
   autoSwapFocus: boolean;
   primaryKeys: string[];
   slotOrder: string[];
+  customZones: DockZones | null;
+  customCenterCols: number;
   topThickness: number;
   rightThickness: number;
   manualTop: boolean;
@@ -86,9 +98,12 @@ const toast = useToast();
 const dockId = new URLSearchParams(window.location.search).get("dock") || "";
 const dockState = ref<DockState | null>(null);
 const preset = ref<string>("auto");
+const basePreset = ref<string>("auto");
 const autoSwapFocus = ref(true);
 const primaryKeys = ref<string[]>([]);
 const slotOrder = ref<string[]>([]);
+const customZones = ref<DockZones | null>(null);
+const customCenterCols = ref(0);
 const topThickness = ref(0);
 const rightThickness = ref(0);
 const manualTop = ref(false);
@@ -104,6 +119,8 @@ const saving = ref(false);
 const actionBusy = ref(false);
 const closing = ref(false);
 const layoutEdited = ref(false);
+const groupDirty = ref(false);
+const activePid = ref(0);
 const snapshots = ref<Record<string, string>>({});
 const baseline = ref<LayoutBaseline | null>(null);
 
@@ -111,6 +128,7 @@ const workspaceRef = ref<HTMLElement | null>(null);
 const workspaceSize = ref({ w: window.innerWidth, h: Math.max(200, window.innerHeight - 32) });
 
 const currentDockId = computed(() => dockState.value?.dock_id || dockId);
+const isMainDock = computed(() => dockState.value?.is_origin !== false);
 const peerDocks = computed(() =>
   (dockState.value?.other_docks || []).filter((p) => p.dock_id && p.dock_id !== currentDockId.value && p.count > 0)
 );
@@ -139,11 +157,15 @@ const slotIndexMap = computed(() => {
 
 const slotMap = computed(() => new Map(orderedSlots.value.map((s) => [s.account_id, s])));
 
+const effectiveBasePreset = computed(() =>
+  isValidPresetId(preset.value) ? preset.value : isValidPresetId(basePreset.value) ? basePreset.value : "auto"
+);
+const isDualMode = computed(() => effectiveBasePreset.value === "dual");
+
 const solved = computed(() => {
   const keys = orderedSlots.value.map((s) => s.account_id);
-  const effectivePreset = isValidPresetId(preset.value) ? preset.value : "auto";
   return solvePreset(
-    effectivePreset,
+    effectiveBasePreset.value,
     keys,
     Math.max(320, workspaceSize.value.w),
     Math.max(220, workspaceSize.value.h),
@@ -153,14 +175,26 @@ const solved = computed(() => {
   );
 });
 
-const topSlots = computed(() =>
-  solved.value.topKeys.map((k) => slotMap.value.get(k)).filter((s): s is DockSlotInfo => Boolean(s))
-);
-const rightSlots = computed(() =>
-  solved.value.rightKeys.map((k) => slotMap.value.get(k)).filter((s): s is DockSlotInfo => Boolean(s))
-);
-const centerSlots = computed(() =>
-  solved.value.centerKeys.map((k) => slotMap.value.get(k)).filter((s): s is DockSlotInfo => Boolean(s))
+const topSlots = computed(() => {
+  const keys = customZones.value ? customZones.value.top : solved.value.topKeys;
+  return keys.map((k) => slotMap.value.get(k)).filter((s): s is DockSlotInfo => Boolean(s));
+});
+const rightSlots = computed(() => {
+  const keys = customZones.value ? customZones.value.right : solved.value.rightKeys;
+  return keys.map((k) => slotMap.value.get(k)).filter((s): s is DockSlotInfo => Boolean(s));
+});
+const centerSlots = computed(() => {
+  const keys = customZones.value ? customZones.value.center : solved.value.centerKeys;
+  return keys.map((k) => slotMap.value.get(k)).filter((s): s is DockSlotInfo => Boolean(s));
+});
+const effectiveCenterCols = computed(() => {
+  if (!customZones.value) return solved.value.centerCols;
+  const count = Math.max(1, centerSlots.value.length);
+  const cols = customCenterCols.value > 0 ? customCenterCols.value : count >= 2 ? 2 : 1;
+  return Math.max(1, Math.min(count, cols));
+});
+const canPromoteSlots = computed(
+  () => effectiveBasePreset.value !== "grid" || topSlots.value.length > 0 || rightSlots.value.length > 0
 );
 
 const effectiveTopPx = computed(() => {
@@ -181,9 +215,13 @@ const effectiveRightPx = computed(() => {
 
 function captureBaseline(): LayoutBaseline {
   return {
+    preset: preset.value,
+    basePreset: basePreset.value,
     autoSwapFocus: autoSwapFocus.value,
     primaryKeys: [...primaryKeys.value],
     slotOrder: [...slotOrder.value],
+    customZones: customZones.value ? cloneDockZones(customZones.value) : null,
+    customCenterCols: customCenterCols.value,
     topThickness: topThickness.value,
     rightThickness: rightThickness.value,
     manualTop: manualTop.value,
@@ -193,11 +231,24 @@ function captureBaseline(): LayoutBaseline {
   };
 }
 
+/** 冻结当前区域归属为自定义布局，避免后续拖动或缩放窗口被预设引擎重排覆盖。 */
+function freezeCustomZones() {
+  if (!customZones.value) {
+    customZones.value = {
+      center: [...solved.value.centerKeys],
+      top: [...solved.value.topKeys],
+      right: [...solved.value.rightKeys]
+    };
+    customCenterCols.value = solved.value.centerCols;
+  }
+}
+
 const dirty = computed(() => {
   const base = baseline.value;
   if (!base) return false;
   return (
     layoutEdited.value ||
+    (isMainDock.value && groupDirty.value) ||
     autoSwapFocus.value !== base.autoSwapFocus ||
     topCollapsed.value !== base.topCollapsed ||
     rightCollapsed.value !== base.rightCollapsed ||
@@ -209,7 +260,7 @@ const dirty = computed(() => {
 });
 
 function isPrimary(key: string): boolean {
-  if (preset.value === "dual") {
+  if (isDualMode.value) {
     return centerSlots.value.some((s) => s.account_id === key);
   }
   return centerSlots.value[0]?.account_id === key;
@@ -234,26 +285,36 @@ let promoteResyncTimer: number | undefined;
 function promotePrimary(key: string, markEdited = editMode.value) {
   if (!key) return;
   if (markEdited) {
+    freezeCustomZones();
     layoutEdited.value = true;
   }
-  const currentMain = centerSlots.value[0]?.account_id;
-  if (currentMain && currentMain !== key && slotOrder.value.length > 0) {
-    const nextOrder = [...slotOrder.value];
-    const idxNew = nextOrder.indexOf(key);
-    const idxOld = nextOrder.indexOf(currentMain);
-    if (idxNew >= 0 && idxOld >= 0) {
-      [nextOrder[idxNew], nextOrder[idxOld]] = [nextOrder[idxOld], nextOrder[idxNew]];
-      slotOrder.value = nextOrder;
-    }
-  }
-  if (preset.value === "dual") {
-    const keepSecond = centerSlots.value.map((s) => s.account_id).filter((k) => k !== key);
-    primaryKeys.value = [key, ...keepSecond].slice(0, 2);
+  if (customZones.value) {
+    customZones.value = swapPrimaryInZones(customZones.value, key, isDualMode.value);
+    slotOrder.value = [...customZones.value.center, ...customZones.value.top, ...customZones.value.right];
+    primaryKeys.value = isDualMode.value
+      ? customZones.value.center.slice(0, 2)
+      : customZones.value.center.slice(0, 1);
   } else {
-    primaryKeys.value = [key];
+    const currentMain = centerSlots.value[0]?.account_id;
+    if (currentMain && currentMain !== key && slotOrder.value.length > 0) {
+      const nextOrder = [...slotOrder.value];
+      const idxNew = nextOrder.indexOf(key);
+      const idxOld = nextOrder.indexOf(currentMain);
+      if (idxNew >= 0 && idxOld >= 0) {
+        [nextOrder[idxNew], nextOrder[idxOld]] = [nextOrder[idxOld], nextOrder[idxNew]];
+        slotOrder.value = nextOrder;
+      }
+    }
+    if (isDualMode.value) {
+      const keepSecond = centerSlots.value.map((s) => s.account_id).filter((k) => k !== key);
+      primaryKeys.value = [key, ...keepSecond].slice(0, 2);
+    } else {
+      primaryKeys.value = [key];
+    }
   }
   void nextTick(() => {
     scheduleSyncSlots();
+    if (markEdited) void syncSecondaryDraft();
     if (promoteResyncTimer) clearTimeout(promoteResyncTimer);
     promoteResyncTimer = window.setTimeout(() => {
       promoteResyncTimer = undefined;
@@ -265,6 +326,7 @@ function promotePrimary(key: string, markEdited = editMode.value) {
 function onSlotHeaderClick(slot: DockSlotInfo) {
   (document.activeElement as HTMLElement | null)?.blur?.();
   if (slot.pid) {
+    activePid.value = slot.pid;
     window.__dockFocusGame?.(slot.pid);
   }
   window.__dockFocusSlot?.(slot.pid || 0, slot.key || slot.account_id);
@@ -289,9 +351,13 @@ function toggleEditMode() {
 function resetLayout() {
   const base = baseline.value;
   if (!base) return;
+  preset.value = base.preset;
+  basePreset.value = base.basePreset;
   autoSwapFocus.value = base.autoSwapFocus;
   primaryKeys.value = [...base.primaryKeys];
   slotOrder.value = [...base.slotOrder];
+  customZones.value = base.customZones ? cloneDockZones(base.customZones) : null;
+  customCenterCols.value = base.customCenterCols;
   topThickness.value = base.topThickness;
   rightThickness.value = base.rightThickness;
   manualTop.value = base.manualTop;
@@ -303,51 +369,59 @@ function resetLayout() {
   toast.info(t("dock.resetOk"));
 }
 
-function applySavedLayout(raw?: string, statePreset?: string, statePrimaryKeys?: string[]) {
-  manualTop.value = false;
-  manualRight.value = false;
-  topThickness.value = 0;
-  rightThickness.value = 0;
-  topCollapsed.value = false;
-  rightCollapsed.value = false;
-  if (!raw) return;
-  try {
-    const parsed = JSON.parse(raw) as DockSavedLayout;
-    const presetOverriddenByGroup =
-      Boolean(statePreset && statePreset !== "custom" && parsed.preset && parsed.preset !== statePreset);
-    if (parsed.preset && (!statePreset || statePreset === "custom")) {
-      preset.value = parsed.preset;
-    }
-    if (!presetOverriddenByGroup) {
-      if (typeof parsed.top === "number" && parsed.top > 0) {
-        topThickness.value = parsed.top;
-        manualTop.value = true;
-      }
-      if (typeof parsed.right === "number" && parsed.right > 0) {
-        rightThickness.value = parsed.right;
-        manualRight.value = true;
-      }
-      if (typeof parsed.top_collapsed === "boolean") topCollapsed.value = parsed.top_collapsed;
-      if (typeof parsed.right_collapsed === "boolean") rightCollapsed.value = parsed.right_collapsed;
-    }
-    if (Array.isArray(parsed.order) && parsed.order.length > 0) slotOrder.value = parsed.order;
-    if ((!statePrimaryKeys || statePrimaryKeys.length === 0) && Array.isArray(parsed.primary_keys) && parsed.primary_keys.length > 0) {
-      primaryKeys.value = preset.value === "dual" ? parsed.primary_keys.slice(0, 2) : parsed.primary_keys.slice(0, 1);
-    }
-  } catch {}
-}
-
 async function loadState() {
   try {
     const data = await apiGet<DockState>(`/api/dock/state?dock_id=${encodeURIComponent(dockId)}`);
     dockState.value = data;
-    preset.value = data.preset || "auto";
     autoSwapFocus.value = Boolean(data.auto_swap_focus);
+    const remoteIds = (data.slots || []).map((s) => s.account_id);
     const rawPrimary = [...(data.primary_keys || [])];
-    primaryKeys.value = preset.value === "dual" ? rawPrimary.slice(0, 2) : rawPrimary.slice(0, 1);
-    slotOrder.value = (data.slots || []).map((s) => s.account_id);
-    applySavedLayout(data.layout_json, data.preset, rawPrimary);
+
+    // 仅当 preset === "custom" 且保存的 zones 账号集合与本次完全一致时恢复自定义布局；否则平滑回退预设。
+    const restored = shouldRestoreSavedLayout(data.preset, data.layout_json, remoteIds);
+    if (restored && restored.zones) {
+      preset.value = "custom";
+      basePreset.value = isValidPresetId(restored.base_preset || "") ? restored.base_preset! : "auto";
+      customZones.value = cloneDockZones(restored.zones);
+      customCenterCols.value =
+        restored.center_cols && restored.center_cols > 0
+          ? restored.center_cols
+          : restored.zones.center.length >= 2
+            ? 2
+            : 1;
+      topThickness.value = typeof restored.top === "number" && restored.top > 0 ? restored.top : 0;
+      rightThickness.value = typeof restored.right === "number" && restored.right > 0 ? restored.right : 0;
+      manualTop.value = topThickness.value > 0;
+      manualRight.value = rightThickness.value > 0;
+      topCollapsed.value = Boolean(restored.top_collapsed);
+      rightCollapsed.value = Boolean(restored.right_collapsed);
+      slotOrder.value = [...restored.zones.center, ...restored.zones.top, ...restored.zones.right];
+      primaryKeys.value = isDualMode.value
+        ? restored.zones.center.slice(0, 2)
+        : restored.zones.center.slice(0, 1);
+    } else {
+      const parsed = parseSavedLayout(data.layout_json);
+      const fallback = isValidPresetId(data.preset || "")
+        ? data.preset!
+        : isValidPresetId(parsed?.base_preset || "")
+          ? parsed!.base_preset!
+          : "auto";
+      preset.value = fallback;
+      basePreset.value = fallback;
+      customZones.value = null;
+      customCenterCols.value = 0;
+      manualTop.value = false;
+      manualRight.value = false;
+      topThickness.value = 0;
+      rightThickness.value = 0;
+      topCollapsed.value = false;
+      rightCollapsed.value = false;
+      slotOrder.value = remoteIds;
+      primaryKeys.value = fallback === "dual" ? rawPrimary.slice(0, 2) : rawPrimary.slice(0, 1);
+    }
+
     layoutEdited.value = false;
+    groupDirty.value = Boolean(data.group_dirty);
     baseline.value = captureBaseline();
     await nextTick();
     scheduleSyncSlots();
@@ -356,51 +430,125 @@ async function loadState() {
   }
 }
 
-async function saveLayout() {
-  if (!dockState.value || saving.value) return;
-  saving.value = true;
-  try {
-    const payloadObj: DockSavedLayout = {
-      version: 1,
-      preset: preset.value,
-      top: manualTop.value ? effectiveTopPx.value : Math.round(solved.value.top),
-      right: manualRight.value ? effectiveRightPx.value : Math.round(solved.value.right),
-      top_collapsed: topCollapsed.value,
-      right_collapsed: rightCollapsed.value,
-      center_cols: solved.value.centerCols,
-      order: orderedSlots.value.map((s) => s.account_id),
-      primary_keys: primaryKeys.value,
-      zones: {
-        center: solved.value.centerKeys,
-        top: solved.value.topKeys,
-        right: solved.value.rightKeys
+function buildCurrentLayoutSnapshot() {
+  const curZones: DockZones = customZones.value
+    ? cloneDockZones(customZones.value)
+    : {
+        center: centerSlots.value.map((s) => s.account_id),
+        top: topSlots.value.map((s) => s.account_id),
+        right: rightSlots.value.map((s) => s.account_id)
+      };
+  const curCenterCols = effectiveCenterCols.value;
+  // 折叠状态下仍保存展开时的栏厚，避免下次展开变成 26px。
+  const curTop =
+    curZones.top.length > 0
+      ? manualTop.value && topThickness.value > 0
+        ? Math.round(topThickness.value)
+        : Math.round(solved.value.top || effectiveTopPx.value)
+      : 0;
+  const curRight =
+    curZones.right.length > 0
+      ? manualRight.value && rightThickness.value > 0
+        ? Math.round(rightThickness.value)
+        : Math.round(solved.value.right || effectiveRightPx.value)
+      : 0;
+  const curOrder = [...curZones.center, ...curZones.top, ...curZones.right];
+  const curPrimary = isDualMode.value ? curZones.center.slice(0, 2) : curZones.center.slice(0, 1);
+  const payloadObj: DockSavedLayout = {
+    version: 2,
+    preset: "custom",
+    base_preset: effectiveBasePreset.value,
+    top: curTop,
+    right: curRight,
+    top_collapsed: topCollapsed.value,
+    right_collapsed: rightCollapsed.value,
+    center_cols: curCenterCols,
+    order: curOrder,
+    primary_keys: curPrimary,
+    zones: curZones
+  };
+  return {
+    curZones,
+    curCenterCols,
+    curTop,
+    curRight,
+    curOrder,
+    curPrimary,
+    serialized: JSON.stringify(payloadObj)
+  };
+}
+
+async function readNativeWindowRectPayload() {
+  let rectPayload: { has_rect?: boolean; x?: number; y?: number; w?: number; h?: number } = {};
+  if (window.__dockGetWindowRect) {
+    try {
+      const wr = await window.__dockGetWindowRect();
+      if (wr && wr.w >= 320 && wr.h >= 240) {
+        rectPayload = {
+          has_rect: true,
+          x: Math.round(wr.x),
+          y: Math.round(wr.y),
+          w: Math.round(wr.w),
+          h: Math.round(wr.h)
+        };
       }
-    };
-    let rectPayload: { has_rect?: boolean; x?: number; y?: number; w?: number; h?: number } = {};
-    if (window.__dockGetWindowRect) {
-      try {
-        const wr = await window.__dockGetWindowRect();
-        if (wr && wr.w >= 320 && wr.h >= 240) {
-          rectPayload = {
-            has_rect: true,
-            x: Math.round(wr.x),
-            y: Math.round(wr.y),
-            w: Math.round(wr.w),
-            h: Math.round(wr.h)
-          };
-        }
-      } catch {}
-    }
+    } catch {}
+  }
+  return rectPayload;
+}
+
+/** 分窗/副容器调整布局或位置后，将草稿同步到后端内存，便于在主容器点一次「保存」统一保存全部窗口。 */
+async function syncSecondaryDraft() {
+  if (!dockState.value || isMainDock.value) return;
+  try {
+    const snap = buildCurrentLayoutSnapshot();
+    const rectPayload = await readNativeWindowRectPayload();
     await apiPost("/api/dock/save", {
       group_id: dockState.value.group_id,
       dock_id: currentDockId.value,
-      preset: preset.value,
+      preset: "custom",
       auto_swap_focus: autoSwapFocus.value,
-      primary_keys: primaryKeys.value,
-      layout_json: JSON.stringify(payloadObj),
+      primary_keys: snap.curPrimary,
+      layout_json: snap.serialized,
+      persist: false,
       ...rectPayload
     });
+  } catch {}
+}
+
+async function saveLayout() {
+  if (!dockState.value || !isMainDock.value || saving.value) return;
+  saving.value = true;
+  try {
+    const snap = buildCurrentLayoutSnapshot();
+    const rectPayload = await readNativeWindowRectPayload();
+    await apiPost("/api/dock/save", {
+      group_id: dockState.value.group_id,
+      dock_id: currentDockId.value,
+      preset: "custom",
+      auto_swap_focus: autoSwapFocus.value,
+      primary_keys: snap.curPrimary,
+      layout_json: snap.serialized,
+      persist: true,
+      ...rectPayload
+    });
+    preset.value = "custom";
+    customZones.value = snap.curZones;
+    customCenterCols.value = snap.curCenterCols;
+    slotOrder.value = snap.curOrder;
+    primaryKeys.value = snap.curPrimary;
+    topThickness.value = snap.curTop;
+    rightThickness.value = snap.curRight;
+    manualTop.value = snap.curTop > 0;
+    manualRight.value = snap.curRight > 0;
+    dockState.value = {
+      ...dockState.value,
+      preset: "custom",
+      layout_json: snap.serialized,
+      group_dirty: false
+    };
     layoutEdited.value = false;
+    groupDirty.value = false;
     baseline.value = captureBaseline();
     toast.success(t("dock.savedOk"));
   } catch (err) {
@@ -414,12 +562,21 @@ async function refreshSlotsPreservingLayout() {
   try {
     const data = await apiGet<DockState>(`/api/dock/state?dock_id=${encodeURIComponent(dockId)}`);
     dockState.value = data;
-    const validIds = new Set((data.slots || []).map((s) => s.account_id));
-    slotOrder.value = [
-      ...slotOrder.value.filter((id) => validIds.has(id)),
-      ...(data.slots || []).map((s) => s.account_id).filter((id) => !slotOrder.value.includes(id))
-    ];
-    primaryKeys.value = primaryKeys.value.filter((id) => validIds.has(id));
+    const nextIds = (data.slots || []).map((s) => s.account_id);
+    const validIds = new Set(nextIds);
+    if (customZones.value) {
+      customZones.value = reconcileZones(customZones.value, nextIds, data.merge_hint);
+      slotOrder.value = [...customZones.value.center, ...customZones.value.top, ...customZones.value.right];
+      primaryKeys.value = isDualMode.value
+        ? customZones.value.center.slice(0, 2)
+        : customZones.value.center.slice(0, 1);
+    } else {
+      slotOrder.value = [
+        ...slotOrder.value.filter((id) => validIds.has(id)),
+        ...nextIds.filter((id) => !slotOrder.value.includes(id))
+      ];
+      primaryKeys.value = primaryKeys.value.filter((id) => validIds.has(id));
+    }
     await nextTick();
     scheduleSyncSlots();
   } catch {}
@@ -435,13 +592,15 @@ async function detachSlot(slot: DockSlotInfo) {
       account_id: slot.account_id
     });
     if (dockState.value) {
-      dockState.value = {
-        ...dockState.value,
-        slots: (dockState.value.slots || []).filter((s) => s.account_id !== slot.account_id)
-      };
+      const rest = (dockState.value.slots || []).filter((s) => s.account_id !== slot.account_id);
+      dockState.value = { ...dockState.value, slots: rest };
+      if (customZones.value) {
+        customZones.value = reconcileZones(customZones.value, rest.map((s) => s.account_id));
+      }
       slotOrder.value = slotOrder.value.filter((id) => id !== slot.account_id);
       primaryKeys.value = primaryKeys.value.filter((id) => id !== slot.account_id);
     }
+    layoutEdited.value = true;
     toast.success(t("dock.detachedOk"));
     await refreshSlotsPreservingLayout();
   } catch (err) {
@@ -482,10 +641,11 @@ async function closeSlotGame(slot: DockSlotInfo) {
       pid: slot.pid || 0
     });
     if (dockState.value) {
-      dockState.value = {
-        ...dockState.value,
-        slots: (dockState.value.slots || []).filter((s) => s.account_id !== slot.account_id)
-      };
+      const rest = (dockState.value.slots || []).filter((s) => s.account_id !== slot.account_id);
+      dockState.value = { ...dockState.value, slots: rest };
+      if (customZones.value) {
+        customZones.value = reconcileZones(customZones.value, rest.map((s) => s.account_id));
+      }
       slotOrder.value = slotOrder.value.filter((id) => id !== slot.account_id);
       primaryKeys.value = primaryKeys.value.filter((id) => id !== slot.account_id);
     }
@@ -510,7 +670,10 @@ function toggleMaximizeDock() {
   } else {
     window.__dockToggleMaximize?.();
   }
-  window.setTimeout(() => scheduleSyncSlots(), 60);
+  window.setTimeout(() => {
+    scheduleSyncSlots();
+    void syncSecondaryDraft();
+  }, 60);
 }
 
 async function closeDock() {
@@ -589,6 +752,7 @@ function startSplitterDrag(axis: "top" | "right", ev: MouseEvent) {
   window.__dockSetMotion?.(true);
 
   const onMove = (me: MouseEvent) => {
+    freezeCustomZones();
     layoutEdited.value = true;
     if (axis === "top") {
       const maxTop = Math.max(120, Math.round(workspaceSize.value.h * 0.48));
@@ -611,6 +775,7 @@ function startSplitterDrag(axis: "top" | "right", ev: MouseEvent) {
     splitCleanup = undefined;
     scheduleSyncSlots();
     scheduleClearSnapshots();
+    void syncSecondaryDraft();
   };
 
   window.addEventListener("mousemove", onMove);
@@ -661,7 +826,7 @@ function stateSig(data: DockState): string {
     .map((p) => `${p.dock_id}:${p.name}:${p.count}`)
     .join("|");
   const primarySig = (data.primary_keys || []).join(",");
-  return `${data.name || ""};${Boolean(data.is_origin)};${data.merge_hint || ""};${primarySig};${slotsSig};${peersSig}`;
+  return `${data.name || ""};${Boolean(data.is_origin)};${Boolean(data.group_dirty)};${data.merge_hint || ""};${primarySig};${slotsSig};${peersSig}`;
 }
 
 async function pollLiveSlots() {
@@ -669,28 +834,39 @@ async function pollLiveSlots() {
     const data = await apiGet<DockState>(`/api/dock/state?dock_id=${encodeURIComponent(dockId)}`);
     if (!dockState.value) {
       dockState.value = data;
+      groupDirty.value = Boolean(data.group_dirty);
       slotOrder.value = (data.slots || []).map((s) => s.account_id);
       baseline.value = captureBaseline();
       await nextTick();
       scheduleSyncSlots();
       return;
     }
+    groupDirty.value = Boolean(data.group_dirty);
     if (stateSig(dockState.value) !== stateSig(data)) {
       const prevSet = new Set(slotOrder.value);
-      const nextIds = new Set((data.slots || []).map((s) => s.account_id));
-      const addedIds = (data.slots || [])
-        .map((s) => s.account_id)
-        .filter((id) => !prevSet.has(id));
+      const nextIdList = (data.slots || []).map((s) => s.account_id);
+      const nextIds = new Set(nextIdList);
+      const addedIds = nextIdList.filter((id) => !prevSet.has(id));
       let keptOrder = slotOrder.value.filter((id) => nextIds.has(id));
       let nextPrimary = primaryKeys.value.filter((id) => nextIds.has(id));
 
-      if (addedIds.length > 0) {
+      if (customZones.value || (addedIds.length > 0 && data.merge_hint)) {
+        if (!customZones.value) freezeCustomZones();
+        customZones.value = reconcileZones(customZones.value!, nextIdList, data.merge_hint);
+        keptOrder = [...customZones.value.center, ...customZones.value.top, ...customZones.value.right];
+        nextPrimary = isDualMode.value
+          ? customZones.value.center.slice(0, 2)
+          : customZones.value.center.slice(0, 1);
+        if (addedIds.length > 0 && data.merge_hint) {
+          layoutEdited.value = true;
+        }
+      } else if (addedIds.length > 0) {
         if (data.merge_hint === "center") {
           const hintPrimary = data.primary_keys?.[0];
           const target = hintPrimary && nextIds.has(hintPrimary) ? hintPrimary : addedIds[0];
           if (target) {
             nextPrimary =
-              preset.value === "dual"
+              isDualMode.value
                 ? [target, ...nextPrimary.filter((k) => k !== target)].slice(0, 2)
                 : [target];
           }
@@ -727,7 +903,8 @@ async function pollLiveSlots() {
         baseline.value = {
           ...baseline.value,
           slotOrder: [...keptOrder],
-          primaryKeys: [...nextPrimary]
+          primaryKeys: [...nextPrimary],
+          customZones: customZones.value ? cloneDockZones(customZones.value) : null
         };
       }
       await nextTick();
@@ -778,6 +955,7 @@ onMounted(() => {
   };
   window.__dockOnDragEnd = () => {
     layoutEdited.value = true;
+    void syncSecondaryDraft();
     if (!inMotion.value) return;
     inMotion.value = false;
     scheduleSyncSlots();
@@ -790,7 +968,8 @@ onMounted(() => {
     scheduleSyncSlots();
   };
   window.__dockOnGameFocused = (pid, byUser) => {
-    if (!byUser || !autoSwapFocus.value) return;
+    activePid.value = pid || 0;
+    if (!pid || !byUser || !autoSwapFocus.value) return;
     const hit = orderedSlots.value.find((s) => s.pid === pid);
     if (hit && !isPrimary(hit.account_id)) {
       promotePrimary(hit.account_id, false);
@@ -907,7 +1086,7 @@ onUnmounted(() => {
             type="button"
             class="tb-pill"
             :class="{ on: autoSwapFocus }"
-            @click="autoSwapFocus = !autoSwapFocus; layoutEdited = true"
+            @click="autoSwapFocus = !autoSwapFocus; layoutEdited = true; syncSecondaryDraft()"
           >
             <Star :size="11" :fill="autoSwapFocus ? 'currentColor' : 'none'" />
             <span>{{ autoSwapFocus ? t("dock.autoSwapOn") : t("dock.autoSwapOff") }}</span>
@@ -936,7 +1115,7 @@ onUnmounted(() => {
         </button>
 
         <button
-          v-if="editMode || dirty"
+          v-if="isMainDock && (editMode || dirty)"
           type="button"
           class="tb-btn accent"
           :disabled="saving"
@@ -992,7 +1171,7 @@ onUnmounted(() => {
               type="button"
               class="zone-toggle"
               :title="topCollapsed ? t('dock.expand') : t('dock.collapse')"
-              @click="topCollapsed = !topCollapsed; layoutEdited = true; scheduleSyncSlots()"
+              @click="freezeCustomZones(); topCollapsed = !topCollapsed; layoutEdited = true; scheduleSyncSlots(); syncSecondaryDraft()"
             >
               <ChevronDown v-if="topCollapsed" :size="13" />
               <ChevronUp v-else :size="13" />
@@ -1012,13 +1191,14 @@ onUnmounted(() => {
               :zone-badge="t('dock.zoneAuxLabel', { n: i + 1 })"
               :edit-mode="editMode"
               :primary="isPrimary(slot.account_id)"
-              :can-promote="preset !== 'grid'"
+              :active="Boolean(slot.pid && slot.pid === activePid)"
+              :can-promote="canPromoteSlots"
               :can-detach="orderedSlots.length > 1"
               :busy="actionBusy"
               :show-snapshot="(inMotion || mergeMenuOpen) && Boolean(snapshotUrl(slot))"
               :snapshot-src="snapshotUrl(slot)"
               @focus="onSlotHeaderClick"
-              @promote="promotePrimary"
+              @promote="(key) => promotePrimary(key, true)"
               @detach="detachSlot"
               @close-game="closeSlotGame"
             />
@@ -1035,7 +1215,7 @@ onUnmounted(() => {
         <div class="zone-mid">
           <section
             class="zone-center"
-            :style="{ gridTemplateColumns: `repeat(${solved.centerCols}, minmax(0, 1fr))` }"
+            :style="{ gridTemplateColumns: `repeat(${effectiveCenterCols}, minmax(0, 1fr))` }"
           >
             <DockSlotCard
               v-for="(slot, i) in centerSlots"
@@ -1046,13 +1226,14 @@ onUnmounted(() => {
               :zone-badge="centerSlots.length > 1 ? `${t('dock.zoneMainLabel')} ${i + 1}` : t('dock.zoneMainLabel')"
               :edit-mode="editMode"
               :primary="isPrimary(slot.account_id)"
-              :can-promote="preset !== 'grid'"
+              :active="Boolean(slot.pid && slot.pid === activePid)"
+              :can-promote="canPromoteSlots"
               :can-detach="orderedSlots.length > 1"
               :busy="actionBusy"
               :show-snapshot="(inMotion || mergeMenuOpen) && Boolean(snapshotUrl(slot))"
               :snapshot-src="snapshotUrl(slot)"
               @focus="onSlotHeaderClick"
-              @promote="promotePrimary"
+              @promote="(key) => promotePrimary(key, true)"
               @detach="detachSlot"
               @close-game="closeSlotGame"
             />
@@ -1075,7 +1256,7 @@ onUnmounted(() => {
                 type="button"
                 class="zone-right-rail"
                 :title="`${t('dock.expand')} ${t('dock.rightZone')} (${rightSlots.length})`"
-                @click="rightCollapsed = false; layoutEdited = true; scheduleSyncSlots()"
+                @click="freezeCustomZones(); rightCollapsed = false; layoutEdited = true; scheduleSyncSlots(); syncSecondaryDraft()"
               >
                 <ChevronLeft :size="14" />
                 <span>{{ rightSlots.length }}</span>
@@ -1088,7 +1269,7 @@ onUnmounted(() => {
                   type="button"
                   class="zone-toggle"
                   :title="t('dock.collapse')"
-                  @click="rightCollapsed = true; layoutEdited = true; scheduleSyncSlots()"
+                  @click="freezeCustomZones(); rightCollapsed = true; layoutEdited = true; scheduleSyncSlots(); syncSecondaryDraft()"
                 >
                   <ChevronRight :size="13" />
                 </button>

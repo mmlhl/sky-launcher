@@ -3,7 +3,9 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   AlertTriangle,
+  ArrowRightLeft,
   Check,
+  Compass,
   Copy,
   Cpu,
   Database,
@@ -30,12 +32,18 @@ import {
   createLauncherShortcut,
   exportBackup,
   factoryReset,
+  getInstallStatus,
   getProvenance,
   getStorageStats,
   importBackup,
   openExternalUrl,
   releaseCheck,
+  updateInstallMode,
   type AppConfig,
+  type InstallMode,
+  type InstallNewerAction,
+  type InstallOlderAction,
+  type InstallStatusView,
   type ProvenanceView,
   type ReleaseLatest,
   type StorageStats,
@@ -48,6 +56,7 @@ const props = defineProps<{
   show: boolean;
   config: AppConfig | null;
   busy: boolean;
+  initialTab?: "general" | "data" | "about";
 }>();
 
 const emit = defineEmits<{
@@ -61,6 +70,7 @@ const emit = defineEmits<{
   (e: "data-changed"): void;
   (e: "open-agreement"): void;
   (e: "open-update", payload: { latest: ReleaseLatest; changelogs: VersionChangelog[] }): void;
+  (e: "install-status-changed", status: InstallStatusView): void;
 }>();
 
 const { locale, t, supportedLocales } = useI18n();
@@ -68,9 +78,14 @@ const toast = useToast();
 const activeTab = ref<"general" | "data" | "about">("general");
 const confirmClear = ref(false);
 const confirmReset = ref(false);
+const confirmCleanManaged = ref(false);
 const pendingClearRefresh = ref(false);
 const storageStats = ref<StorageStats | null>(null);
 const storageLoading = ref(false);
+const installStatus = ref<InstallStatusView | null>(null);
+const installLoading = ref(false);
+const installSaving = ref(false);
+const migrating = ref(false);
 const provenanceView = ref<ProvenanceView | null>(null);
 const provenanceLoading = ref(false);
 const checkingUpdate = ref(false);
@@ -164,6 +179,20 @@ async function loadStorageStats() {
   }
 }
 
+async function loadInstallStatus() {
+  if (installLoading.value) return;
+  installLoading.value = true;
+  try {
+    const status = await getInstallStatus();
+    installStatus.value = status;
+    emit("install-status-changed", status);
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    installLoading.value = false;
+  }
+}
+
 async function loadProvenance(refresh = false) {
   if (provenanceLoading.value) return;
   provenanceLoading.value = true;
@@ -177,10 +206,20 @@ async function loadProvenance(refresh = false) {
 }
 
 watch(
+  () => props.show,
+  (show) => {
+    if (show && props.initialTab) {
+      activeTab.value = props.initialTab;
+    }
+  }
+);
+
+watch(
   () => [props.show, activeTab.value] as const,
   ([show, tab]) => {
     if (show && tab === "data") {
       void loadStorageStats();
+      void loadInstallStatus();
     } else if (show && tab === "about") {
       void loadProvenance(false);
     }
@@ -318,13 +357,101 @@ async function onImportBackup() {
 async function onCreateLauncherShortcut() {
   if (creatingShortcut.value) return;
   creatingShortcut.value = true;
+  const wasStale = Boolean(installStatus.value?.launcher_shortcut_stale);
   try {
     const res = await createLauncherShortcut();
-    toast.success(t("shortcut.createdOk", { name: res.name, path: res.path }));
+    toast.success(
+      wasStale ? t("install.shortcutUpdatedOk") : t("shortcut.createdOk", { name: res.name, path: res.path })
+    );
+    void loadInstallStatus();
   } catch (err) {
     toast.error((err as Error).message);
   } finally {
     creatingShortcut.value = false;
+  }
+}
+
+async function onSelectInstallMode(mode: InstallMode) {
+  if (installSaving.value || migrating.value) return;
+  if (installStatus.value?.install_mode === mode) return;
+  installSaving.value = true;
+  confirmCleanManaged.value = false;
+  try {
+    const next = await updateInstallMode({ mode });
+    installStatus.value = next;
+    emit("install-status-changed", next);
+    toast.success(t("install.modeSavedOk"));
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    installSaving.value = false;
+  }
+}
+
+async function onMigrateToManaged() {
+  if (installSaving.value || migrating.value) return;
+  migrating.value = true;
+  confirmCleanManaged.value = false;
+  try {
+    const next = await updateInstallMode({
+      mode: "managed",
+      migrate_now: true,
+      launch_migrated: true,
+      update_shortcut: Boolean(installStatus.value?.launcher_shortcut_exists)
+    });
+    installStatus.value = next;
+    emit("install-status-changed", next);
+    toast.success(t("install.migrateRestartToast"));
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    migrating.value = false;
+  }
+}
+
+async function onCleanManagedCopy() {
+  if (installSaving.value || migrating.value) return;
+  installSaving.value = true;
+  try {
+    const next = await updateInstallMode({ clean_managed: true });
+    installStatus.value = next;
+    confirmCleanManaged.value = false;
+    emit("install-status-changed", next);
+    toast.success(t("install.cleanManagedOk"));
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    installSaving.value = false;
+  }
+}
+
+async function onChangeNewerAction(action: InstallNewerAction) {
+  if (installSaving.value || migrating.value) return;
+  installSaving.value = true;
+  try {
+    const next = await updateInstallMode({ newer_action: action });
+    installStatus.value = next;
+    emit("install-status-changed", next);
+    toast.success(t("install.modeSavedOk"));
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    installSaving.value = false;
+  }
+}
+
+async function onChangeOlderAction(action: InstallOlderAction) {
+  if (installSaving.value || migrating.value) return;
+  installSaving.value = true;
+  try {
+    const next = await updateInstallMode({ older_action: action });
+    installStatus.value = next;
+    emit("install-status-changed", next);
+    toast.success(t("install.modeSavedOk"));
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    installSaving.value = false;
   }
 }
 
@@ -347,6 +474,7 @@ async function onFactoryReset() {
 function close() {
   confirmClear.value = false;
   confirmReset.value = false;
+  confirmCleanManaged.value = false;
   emit("update:show", false);
 }
 
@@ -464,6 +592,74 @@ const steamModeDesc = computed(() => {
   if (m === "native") return t("settings.steamModeNative");
   if (m === "stub") return t("settings.steamModeStub");
   return t("settings.steamModeAuto");
+});
+
+const installEffectiveMode = computed<"managed" | "portable">(() =>
+  installStatus.value?.install_mode === "portable" ? "portable" : "managed"
+);
+
+const installBadgeClass = computed(() => {
+  const st = installStatus.value;
+  if (!st) return "";
+  if (st.is_dev_build) return "prov-dev";
+  if (st.is_managed) return "prov-verified";
+  if (st.install_mode === "portable") return "ok";
+  return "prov-unverified";
+});
+
+const installBadgeLabel = computed(() => {
+  const st = installStatus.value;
+  if (!st) return "";
+  if (st.is_dev_build) return t("install.badgeDev");
+  if (st.is_managed) return t("install.badgeManaged");
+  if (st.install_mode === "portable") return t("install.badgePortable");
+  return t("install.badgeExternalManaged");
+});
+
+const installModeDesc = computed(() => {
+  const st = installStatus.value;
+  if (!st) return "";
+  if (st.is_dev_build) return t("install.descDev");
+  if (st.install_mode === "portable") {
+    return st.is_managed ? t("install.descPortableInsideManaged") : t("install.descPortableActive");
+  }
+  return st.is_managed ? t("install.descManagedActive") : t("install.descManagedPending");
+});
+
+const showMigrateAction = computed(() => {
+  const st = installStatus.value;
+  if (!st || st.is_dev_build || st.is_managed) return false;
+  return installEffectiveMode.value === "managed" || st.in_volatile_dir;
+});
+
+const showCleanManagedAction = computed(() => {
+  const st = installStatus.value;
+  if (!st) return false;
+  return st.install_mode === "portable" && !st.is_managed && st.managed_exists;
+});
+
+const showConflictPolicies = computed(() => installEffectiveMode.value !== "portable");
+
+const shortcutDesc = computed(() => {
+  const st = installStatus.value;
+  if (!st) return "";
+  if (st.launcher_shortcut_exists && st.launcher_shortcut_stale) {
+    return t("install.shortcutDescStale", { target: st.launcher_shortcut_target || "—" });
+  }
+  if (st.launcher_shortcut_exists) {
+    return t("install.shortcutDescValid", {
+      target: st.launcher_shortcut_target || st.expected_shortcut_target || "—"
+    });
+  }
+  return t("install.shortcutDescMissing", {
+    target: st.expected_shortcut_target || st.current_exe || "—"
+  });
+});
+
+const shortcutBtnLabel = computed(() => {
+  const st = installStatus.value;
+  if (!st || !st.launcher_shortcut_exists) return t("install.shortcutCreateBtn");
+  return st.launcher_shortcut_stale ? t("install.shortcutUpdateBtn") : t("install.shortcutRecreateBtn");
 });
 </script>
 
@@ -865,6 +1061,154 @@ const steamModeDesc = computed(() => {
 
           <template v-else-if="activeTab === 'data'">
             <section class="card-group">
+              <h3 class="card-title"><Compass :size="13" /><span>{{ t("install.sectionTitle") }}</span></h3>
+              <div class="card">
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">
+                      <span>{{ t("install.modeTitle") }}</span>
+                      <span v-if="installStatus" class="pill" :class="installBadgeClass">{{ installBadgeLabel }}</span>
+                    </div>
+                    <div v-if="installStatus" class="srow-desc">{{ installModeDesc }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <div class="segs">
+                      <button
+                        type="button"
+                        :disabled="busy || installSaving || migrating || !installStatus"
+                        :class="{ on: installEffectiveMode === 'managed' }"
+                        @click="onSelectInstallMode('managed')"
+                      >
+                        {{ t("install.modeManaged") }}
+                      </button>
+                      <button
+                        type="button"
+                        :disabled="busy || installSaving || migrating || !installStatus"
+                        :class="{ on: installEffectiveMode === 'portable' }"
+                        @click="onSelectInstallMode('portable')"
+                      >
+                        {{ t("install.modePortable") }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="installStatus?.current_exe" class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("install.currentExeLabel") }}</div>
+                    <div class="srow-desc">
+                      <span class="mono-pill ellipsis" :title="installStatus.current_exe">{{ installStatus.current_exe }}</span>
+                    </div>
+                    <template v-if="installStatus.managed_exists && !installStatus.is_managed && installStatus.managed_path">
+                      <div class="srow-desc install-subpath">
+                        <span>{{ t("install.managedPathLabel") }}:</span>
+                        <span class="mono-pill ellipsis" :title="installStatus.managed_path">{{ installStatus.managed_path }}</span>
+                      </div>
+                    </template>
+                  </div>
+                  <div v-if="showMigrateAction || showCleanManagedAction" class="srow-ctrl">
+                    <button
+                      v-if="showMigrateAction"
+                      type="button"
+                      class="primary-btn"
+                      :disabled="busy || installSaving || migrating"
+                      @click="onMigrateToManaged"
+                    >
+                      <ArrowRightLeft :size="13" />
+                      <span>{{ migrating ? t("install.migrating") : t("install.migrateAndRestart") }}</span>
+                    </button>
+                    <template v-if="showCleanManagedAction">
+                      <template v-if="confirmCleanManaged">
+                        <button type="button" class="ctrl-btn" :disabled="installSaving" @click="confirmCleanManaged = false">
+                          {{ t("actions.cancel") }}
+                        </button>
+                        <button type="button" class="ctrl-btn danger" :disabled="busy || installSaving" @click="onCleanManagedCopy">
+                          {{ t("actions.confirm") }}
+                        </button>
+                      </template>
+                      <button
+                        v-else
+                        type="button"
+                        class="ctrl-btn danger"
+                        :disabled="busy || installSaving"
+                        @click="confirmCleanManaged = true"
+                      >
+                        <Trash2 :size="13" />
+                        <span>{{ t("install.cleanManagedBtn") }}</span>
+                      </button>
+                    </template>
+                  </div>
+                </div>
+                <div v-if="confirmCleanManaged" class="warn-banner">
+                  <AlertTriangle :size="14" /><span>{{ t("install.cleanManagedConfirm") }}</span>
+                </div>
+
+                <template v-if="installStatus && showConflictPolicies">
+                  <div class="srow srow-wrap">
+                    <div class="srow-meta">
+                      <div class="srow-title">{{ t("install.conflictNewerTitle") }}</div>
+                      <div class="srow-desc">{{ t("install.conflictNewerDesc") }}</div>
+                    </div>
+                    <div class="srow-ctrl">
+                      <select
+                        class="ctrl-sel"
+                        :disabled="busy || installSaving || migrating"
+                        :value="installStatus.newer_action || ''"
+                        @change="(e) => onChangeNewerAction((e.target as HTMLSelectElement).value as InstallNewerAction)"
+                      >
+                        <option value="">{{ t("install.conflictAsk") }}</option>
+                        <option value="auto_replace">{{ t("install.conflictAutoReplace") }}</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="srow srow-wrap">
+                    <div class="srow-meta">
+                      <div class="srow-title">{{ t("install.conflictOlderTitle") }}</div>
+                      <div class="srow-desc">{{ t("install.conflictOlderDesc") }}</div>
+                    </div>
+                    <div class="srow-ctrl">
+                      <select
+                        class="ctrl-sel"
+                        :disabled="busy || installSaving || migrating"
+                        :value="installStatus.older_action || ''"
+                        @change="(e) => onChangeOlderAction((e.target as HTMLSelectElement).value as InstallOlderAction)"
+                      >
+                        <option value="">{{ t("install.conflictAsk") }}</option>
+                        <option value="launch_managed">{{ t("install.conflictLaunchManaged") }}</option>
+                      </select>
+                    </div>
+                  </div>
+                </template>
+
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">
+                      <span>{{ t("install.shortcutTitle") }}</span>
+                      <span
+                        v-if="installStatus?.launcher_shortcut_exists"
+                        class="pill"
+                        :class="installStatus.launcher_shortcut_stale ? 'prov-unverified' : 'ok'"
+                      >
+                        {{ installStatus.launcher_shortcut_stale ? t("install.shortcutStale") : t("install.shortcutCreated") }}
+                      </span>
+                    </div>
+                    <div class="srow-desc">{{ shortcutDesc }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button
+                      type="button"
+                      :class="installStatus?.launcher_shortcut_stale ? 'primary-btn' : 'ctrl-btn'"
+                      :disabled="busy || creatingShortcut"
+                      @click="onCreateLauncherShortcut"
+                    >
+                      <ExternalLink :size="13" /><span>{{ shortcutBtnLabel }}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="card-group">
               <div class="card-head-row">
                 <h3 class="card-title"><Database :size="13" /><span>{{ t("storage.sectionTitle") }}</span></h3>
                 <button type="button" class="ctrl-btn sm-btn" :disabled="storageLoading" @click="loadStorageStats">
@@ -942,12 +1286,9 @@ const steamModeDesc = computed(() => {
                 </div>
                 <div class="srow srow-wrap">
                   <div class="srow-meta">
-                    <div class="srow-title">{{ t("shortcut.launcherBtn") }}</div>
+                    <div class="srow-title">{{ t("settings.viewAgreement") }}</div>
                   </div>
                   <div class="srow-ctrl">
-                    <button type="button" class="ctrl-btn" :disabled="busy || creatingShortcut" @click="onCreateLauncherShortcut">
-                      <ExternalLink :size="13" /><span>{{ t("shortcut.launcherBtn") }}</span>
-                    </button>
                     <button type="button" class="ctrl-btn" :disabled="busy" @click="emit('open-agreement')">
                       <FileText :size="13" /><span>{{ t("settings.viewAgreement") }}</span>
                     </button>
@@ -1285,6 +1626,13 @@ const steamModeDesc = computed(() => {
 
 .copy-ok {
   color: #7fc9a0;
+}
+
+.install-subpath {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
 }
 
 @keyframes settings-spin {

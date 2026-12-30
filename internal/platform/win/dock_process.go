@@ -140,3 +140,34 @@ func (s *WebDockSupervisor) ActiveIDs() []string {
 	sort.Strings(ids)
 	return ids
 }
+
+// WindowRect 实测指定容器子进程当前可见主窗口的物理像素矩形（最小化或未就绪时返回 false）。
+func (s *WebDockSupervisor) WindowRect(id string) (WindowRect, bool) {
+	if s == nil || id == "" {
+		return WindowRect{}, false
+	}
+	s.mu.Lock()
+	cmd := s.procs[id]
+	s.mu.Unlock()
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
+		return WindowRect{}, false
+	}
+	h := FindLargestVisibleWindow(uint32(cmd.Process.Pid))
+	if h == 0 {
+		return WindowRect{}, false
+	}
+	px := enterPhysicalPixels()
+	defer px.restore()
+	if iconic, _, _ := procIsIconic.Call(h); iconic != 0 {
+		return WindowRect{}, false
+	}
+	r, ok := getWindowRect(h)
+	if !ok {
+		return WindowRect{}, false
+	}
+	w, hgt := int(r.Right-r.Left), int(r.Bottom-r.Top)
+	if w < 320 || hgt < 240 {
+		return WindowRect{}, false
+	}
+	return WindowRect{X: int(r.Left), Y: int(r.Top), W: w, H: hgt}, true
+}

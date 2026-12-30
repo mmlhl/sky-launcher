@@ -1,6 +1,6 @@
 <!-- @summary 减负版多开启动组与多容器编排视图（左列分组列表 + 右侧容器/自由窗编辑器与多屏画布） -->
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   AppWindow,
   ChevronDown,
@@ -276,6 +276,7 @@ function togglePrimarySlot(id: string) {
 function setDockPreset(p: "grid" | "auto" | "top" | "right" | "dual") {
   if (!activeDock.value) return;
   activeDock.value.preset = p;
+  activeDock.value.layout_json = "";
   const keys = activeDock.value.primary_keys || [];
   if (p === "grid") {
     activeDock.value.primary_keys = [];
@@ -518,7 +519,42 @@ function modeShortLabel(mode: string): string {
   return t("groups.modeFreeShort");
 }
 
-onMounted(() => void loadInitial());
+async function syncGroupsFromDiskIfClean() {
+  if (dirty.value || saving.value) return;
+  try {
+    const grpList = await apiGet<LaunchGroup[]>("/api/groups");
+    groups.value = grpList || [];
+    const target = groups.value.find((g) => g.id === selectedId.value) || groups.value[0];
+    if (target) {
+      const keepDockIdx = activeDockIdx.value;
+      selectGroup(target);
+      if (draft.value?.docks?.length) {
+        activeDockIdx.value = Math.max(0, Math.min(keepDockIdx, draft.value.docks.length - 1));
+      }
+    }
+  } catch {}
+}
+
+function onWindowFocusSync() {
+  void syncGroupsFromDiskIfClean();
+}
+
+function onVisibilitySync() {
+  if (document.visibilityState === "visible") {
+    void syncGroupsFromDiskIfClean();
+  }
+}
+
+onMounted(() => {
+  void loadInitial();
+  window.addEventListener("focus", onWindowFocusSync);
+  document.addEventListener("visibilitychange", onVisibilitySync);
+});
+
+onUnmounted(() => {
+  window.removeEventListener("focus", onWindowFocusSync);
+  document.removeEventListener("visibilitychange", onVisibilitySync);
+});
 </script>
 
 <template>
@@ -723,8 +759,13 @@ onMounted(() => void loadInitial());
             </div>
             <div class="srow srow-wrap">
               <div class="srow-meta">
-                <div class="srow-title">{{ t("groups.presetLabel") }}</div>
-                <div class="srow-desc">{{ t("groups.presetCustomHint") }}</div>
+                <div class="srow-title">
+                  <span>{{ t("groups.presetLabel") }}</span>
+                  <span v-if="activeDock.preset === 'custom'" class="pill ok" style="margin-left: 6px">{{ t("groups.presetCustom") }}</span>
+                </div>
+                <div class="srow-desc">
+                  {{ activeDock.preset === "custom" ? t("groups.presetCustomActiveHint") : t("groups.presetCustomHint") }}
+                </div>
               </div>
               <div class="segs">
                 <button

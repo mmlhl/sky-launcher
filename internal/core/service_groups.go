@@ -37,10 +37,10 @@ type CapturedRectsResult struct {
 	Rects   []CapturedWindowRect `json:"rects"`
 }
 
-func (s *Service) ListGroups() ([]LaunchGroup, error)        { return s.store.ListGroups() }
+func (s *Service) ListGroups() ([]LaunchGroup, error)           { return s.store.ListGroups() }
 func (s *Service) SaveGroup(g LaunchGroup) (LaunchGroup, error) { return s.store.SaveGroup(g) }
-func (s *Service) DeleteGroup(id string) error               { return s.store.DeleteGroup(id) }
-func (s *Service) ListMonitors() []win.MonitorInfo           { return win.ListMonitors() }
+func (s *Service) DeleteGroup(id string) error                  { return s.store.DeleteGroup(id) }
+func (s *Service) ListMonitors() []win.MonitorInfo              { return win.ListMonitors() }
 
 // CaptureRunningRects 采集所有存活实例的物理窗口矩形、Z 序索引与当前主屏工作区尺寸。
 func (s *Service) CaptureRunningRects() (CapturedRectsResult, error) {
@@ -324,26 +324,28 @@ type DockPeerSummary struct {
 
 // DockRuntimeState 描述单个活动停靠容器的完整运行时状态快照。
 type DockRuntimeState struct {
-	DockID        string            `json:"dock_id"`
-	GroupID       string            `json:"group_id,omitempty"`
-	Name          string            `json:"name"`
-	IsOrigin      bool              `json:"is_origin"`
-	OriginName    string            `json:"origin_name,omitempty"`
-	MergeHint     string            `json:"merge_hint,omitempty"`
-	Monitor       string            `json:"monitor"`
-	WorkArea      win.WorkArea      `json:"work_area"`
-	Preset        string            `json:"preset"`
-	AutoSwapFocus bool              `json:"auto_swap_focus"`
-	PrimaryKeys   []string          `json:"primary_keys,omitempty"`
-	AccountIDs    []string          `json:"account_ids"`
-	LayoutJSON    string            `json:"layout_json,omitempty"`
-	Top           float64           `json:"top,omitempty"`
-	Right         float64           `json:"right,omitempty"`
-	CenterCols    int               `json:"center_cols,omitempty"`
-	Slots         []DockSlotState   `json:"slots"`
-	OtherDocks    []DockPeerSummary `json:"other_docks,omitempty"`
-	Active        bool              `json:"active"`
-	UpdatedAt     string            `json:"updated_at"`
+	DockID         string            `json:"dock_id"`
+	GroupID        string            `json:"group_id,omitempty"`
+	Name           string            `json:"name"`
+	IsOrigin       bool              `json:"is_origin"`
+	OriginName     string            `json:"origin_name,omitempty"`
+	MergeHint      string            `json:"merge_hint,omitempty"`
+	Monitor        string            `json:"monitor"`
+	WorkArea       win.WorkArea      `json:"work_area"`
+	Preset         string            `json:"preset"`
+	AutoSwapFocus  bool              `json:"auto_swap_focus"`
+	PrimaryKeys    []string          `json:"primary_keys,omitempty"`
+	AccountIDs     []string          `json:"account_ids"`
+	LayoutJSON     string            `json:"layout_json,omitempty"`
+	LiveLayoutJSON string            `json:"-"`
+	GroupDirty     bool              `json:"group_dirty,omitempty"`
+	Top            float64           `json:"top,omitempty"`
+	Right          float64           `json:"right,omitempty"`
+	CenterCols     int               `json:"center_cols,omitempty"`
+	Slots          []DockSlotState   `json:"slots"`
+	OtherDocks     []DockPeerSummary `json:"other_docks,omitempty"`
+	Active         bool              `json:"active"`
+	UpdatedAt      string            `json:"updated_at"`
 }
 
 // DockSaveOptions 描述容器运行期保存预设、布局、主副切换与主位账号的可选参数。
@@ -354,6 +356,7 @@ type DockSaveOptions struct {
 	LayoutJSON    *string   `json:"layout_json"`
 	AutoSwapFocus *bool     `json:"auto_swap_focus"`
 	PrimaryKeys   *[]string `json:"primary_keys"`
+	Persist       *bool     `json:"persist,omitempty"`
 	HasRect       bool      `json:"has_rect"`
 	X             int       `json:"x"`
 	Y             int       `json:"y"`
@@ -367,6 +370,7 @@ type DockStateHub struct {
 	mu         sync.RWMutex
 	docks      map[string]*DockRuntimeState
 	order      []string
+	groupDirty map[string]bool
 	baseURL    string
 	supervisor *win.WebDockSupervisor
 }
@@ -374,8 +378,9 @@ type DockStateHub struct {
 // NewDockStateHub 创建停靠容器运行时状态中心。
 func NewDockStateHub(svc *Service) *DockStateHub {
 	h := &DockStateHub{
-		svc:   svc,
-		docks: make(map[string]*DockRuntimeState),
+		svc:        svc,
+		docks:      make(map[string]*DockRuntimeState),
+		groupDirty: make(map[string]bool),
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		h.supervisor = win.NewWebDockSupervisor(exe, func(dockID string) {
@@ -407,6 +412,9 @@ func (h *DockStateHub) onDockProcessExited(dockID string) {
 	}
 	delete(h.docks, dockID)
 	h.removeOrderLocked(dockID)
+	if existed && st != nil && st.GroupID != "" {
+		h.ensureGroupMainDockLocked(st.GroupID)
+	}
 	h.mu.Unlock()
 
 	// 若容器仍在活动表中（非合并/脱离主动关闭），说明用户从任务栏或 Alt+F4 关闭了容器，并发秒停容器内的游戏进程。
@@ -490,8 +498,20 @@ func (h *DockStateHub) RegisterFromGroup(g LaunchGroup, insts []*runtime.Instanc
 	}
 	accLabels := h.accountLabelMap()
 	specs := make([]win.WebDockSpec, 0, len(g.Docks))
-	for _, d := range g.Docks {
+	if g.ID != "" {
+		delete(h.groupDirty, g.ID)
+	}
+	mainName := ""
+	if len(g.Docks) > 0 {
+		mainName = g.Docks[0].Name
+	}
+	for i, d := range g.Docks {
 		state := buildDockRuntimeState(g.ID, d, mons, instByID, accLabels)
+		// 每组仅首位容器作为主容器（显示统一保存按钮），其余容器作为分窗跟随主容器统一保存。
+		state.IsOrigin = i == 0
+		if i > 0 {
+			state.OriginName = mainName
+		}
 		if _, exists := h.docks[d.ID]; !exists {
 			h.order = append(h.order, d.ID)
 		}
@@ -566,6 +586,9 @@ func (h *DockStateHub) GetDockRuntimeState(dockID string) (DockRuntimeState, err
 	var cloned *DockRuntimeState
 	if target != nil {
 		cp := cloneDockState(target)
+		if cp.GroupID != "" {
+			cp.GroupDirty = h.groupDirty[cp.GroupID]
+		}
 		h.populateOtherDocksLocked(&cp)
 		cloned = &cp
 	}
@@ -604,7 +627,10 @@ func (h *DockStateHub) SaveDockRuntimeLayout(dockID, groupID, preset, layoutJSON
 	})
 }
 
-// SaveDockRuntimeConfig 保存容器预设、布局 JSON、自动主副切换与主位账号配置，并在关联启动组时持久化。
+// SaveDockRuntimeConfig 保存容器布局与窗口位置。
+//   - opts.Persist 为 false 时仅将当前容器的最新草稿（布局/矩形）同步到内存并标记同组待保存（供副窗/分窗上报）；
+//   - 默认（Persist 为 nil 或 true）由主容器触发整组落盘：一次性采集同组所有在线容器的真实窗口位置、账号归属与最新布局，
+//     并全部标记为自定义布局写回启动组，确保下次启动按当前全部窗口原样恢复。
 func (h *DockStateHub) SaveDockRuntimeConfig(opts DockSaveOptions) (DockRuntimeState, error) {
 	dockID := strings.TrimSpace(opts.DockID)
 	groupID := strings.TrimSpace(opts.GroupID)
@@ -612,6 +638,7 @@ func (h *DockStateHub) SaveDockRuntimeConfig(opts DockSaveOptions) (DockRuntimeS
 	if dockID == "" {
 		return DockRuntimeState{}, errors.New("容器 ID 不能为空")
 	}
+	persist := opts.Persist == nil || *opts.Persist
 
 	var layoutStr string
 	var hasLayout bool
@@ -622,24 +649,57 @@ func (h *DockStateHub) SaveDockRuntimeConfig(opts DockSaveOptions) (DockRuntimeS
 		}
 	}
 
+	// 双保险采集容器物理矩形：优先使用前端上报的有效矩形，否则主进程直接向子进程窗口实测兜底。
+	hasRect := opts.HasRect && opts.W >= 320 && opts.H >= 240
+	rx, ry, rw, rh := opts.X, opts.Y, opts.W, opts.H
+	if !hasRect && h.supervisor != nil {
+		if measured, okRect := h.supervisor.WindowRect(dockID); okRect {
+			hasRect = true
+			rx, ry, rw, rh = measured.X, measured.Y, measured.W, measured.H
+		}
+	}
+
 	instByID := h.liveInstanceMap()
 	accLabels := h.accountLabelMap()
 	var persistToGroup bool
+	var groupDockSnapshots []DockContainer
 
 	h.mu.Lock()
 	st, ok := h.docks[dockID]
 	if ok {
-		if st.IsOrigin {
-			if groupID == "" {
-				groupID = st.GroupID
-			}
-			persistToGroup = groupID != ""
+		if groupID == "" {
+			groupID = st.GroupID
 		}
+		if !persist {
+			// 仅刷新内存草稿（供副窗/分窗拖动分隔条或移动窗口后同步），并提醒主容器出现未保存更改。
+			if opts.LayoutJSON != nil && layoutStr != "" {
+				st.LiveLayoutJSON = layoutStr
+			}
+			if opts.AutoSwapFocus != nil {
+				st.AutoSwapFocus = *opts.AutoSwapFocus
+			}
+			if opts.PrimaryKeys != nil {
+				st.PrimaryKeys = dedupeNonEmptyStrings(*opts.PrimaryKeys)
+			}
+			if hasRect {
+				st.Monitor = DockMonitorCustom
+				st.WorkArea = win.WorkArea{X: rx, Y: ry, W: rw, H: rh}
+			}
+			if groupID != "" {
+				h.groupDirty[groupID] = true
+			}
+			st.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
+			h.mu.Unlock()
+			return h.GetDockRuntimeState(dockID)
+		}
+
+		persistToGroup = groupID != ""
 		if preset != "" {
 			st.Preset = normalizeDockPreset(preset)
 		}
 		if opts.LayoutJSON != nil && (layoutStr != "" || st.Preset == DockPresetCustom) {
 			st.LayoutJSON = layoutStr
+			st.LiveLayoutJSON = layoutStr
 			hasLayout = true
 		}
 		if opts.AutoSwapFocus != nil {
@@ -648,41 +708,118 @@ func (h *DockStateHub) SaveDockRuntimeConfig(opts DockSaveOptions) (DockRuntimeS
 		if opts.PrimaryKeys != nil {
 			st.PrimaryKeys = dedupeNonEmptyStrings(*opts.PrimaryKeys)
 		}
-		if opts.HasRect && opts.W >= 320 && opts.H >= 240 {
+		if hasRect {
 			st.Monitor = DockMonitorCustom
-			st.WorkArea = win.WorkArea{X: opts.X, Y: opts.Y, W: opts.W, H: opts.H}
+			st.WorkArea = win.WorkArea{X: rx, Y: ry, W: rw, H: rh}
 		}
 		st.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
 		recomputeDockSlots(st, instByID, accLabels)
+
+		if persistToGroup {
+			// 收集同启动组全部在线容器（主容器排首位，其余按顺序排列），统一转为自定义并保存全部窗口位置与布局。
+			peerStates := make([]*DockRuntimeState, 0, len(h.docks))
+			seen := make(map[string]bool, len(h.docks))
+			for _, id := range h.order {
+				if peer, exists := h.docks[id]; exists && peer.GroupID == groupID && len(peer.AccountIDs) > 0 && peer.IsOrigin {
+					seen[id] = true
+					peerStates = append(peerStates, peer)
+				}
+			}
+			for _, id := range h.order {
+				if peer, exists := h.docks[id]; exists && !seen[id] && peer.GroupID == groupID && len(peer.AccountIDs) > 0 {
+					seen[id] = true
+					peerStates = append(peerStates, peer)
+				}
+			}
+			for id, peer := range h.docks {
+				if !seen[id] && peer.GroupID == groupID && len(peer.AccountIDs) > 0 {
+					peerStates = append(peerStates, peer)
+				}
+			}
+
+			if len(peerStates) > 0 {
+				groupDockSnapshots = make([]DockContainer, 0, len(peerStates))
+				for idx, peer := range peerStates {
+					wa := peer.WorkArea
+					mon := peer.Monitor
+					if peer.DockID != dockID && h.supervisor != nil {
+						if measured, okRect := h.supervisor.WindowRect(peer.DockID); okRect {
+							mon = DockMonitorCustom
+							wa = win.WorkArea{X: measured.X, Y: measured.Y, W: measured.W, H: measured.H}
+							peer.Monitor = mon
+							peer.WorkArea = wa
+						}
+					}
+					if peer.LiveLayoutJSON != "" {
+						peer.LayoutJSON = peer.LiveLayoutJSON
+					}
+					// 主容器保存自定义布局时，同组全部容器统一从预设转为自定义布局与自定义位置。
+					if st.Preset == DockPresetCustom || peer.DockID != dockID {
+						peer.Preset = DockPresetCustom
+					}
+					if wa.W >= 320 && wa.H >= 240 {
+						mon = DockMonitorCustom
+						peer.Monitor = mon
+					}
+					peer.IsOrigin = idx == 0
+					if idx == 0 {
+						peer.OriginName = ""
+					} else {
+						peer.OriginName = peerStates[0].Name
+					}
+					groupDockSnapshots = append(groupDockSnapshots, DockContainer{
+						ID:            peer.DockID,
+						Name:          peer.Name,
+						Monitor:       mon,
+						X:             wa.X,
+						Y:             wa.Y,
+						W:             wa.W,
+						H:             wa.H,
+						Preset:        peer.Preset,
+						AutoSwapFocus: peer.AutoSwapFocus,
+						PrimaryKeys:   append([]string(nil), peer.PrimaryKeys...),
+						AccountIDs:    append([]string(nil), peer.AccountIDs...),
+						LayoutJSON:    peer.LayoutJSON,
+					})
+				}
+			}
+			delete(h.groupDirty, groupID)
+		}
 	} else {
-		persistToGroup = groupID != ""
+		persistToGroup = persist && groupID != ""
 		hasLayout = opts.LayoutJSON != nil
 	}
 	h.mu.Unlock()
 
 	if persistToGroup && h.svc != nil {
-		updatedGroup, err := h.svc.store.UpdateDockConfig(groupID, dockID, DockConfigPatch{
-			Preset:        preset,
-			LayoutJSON:    layoutStr,
-			HasLayoutJSON: hasLayout,
-			AutoSwapFocus: opts.AutoSwapFocus,
-			PrimaryKeys:   opts.PrimaryKeys,
-			HasRect:       opts.HasRect && opts.W >= 320 && opts.H >= 240,
-			X:             opts.X,
-			Y:             opts.Y,
-			W:             opts.W,
-			H:             opts.H,
-		})
-		if err != nil {
-			return DockRuntimeState{}, err
-		}
-		if !ok {
-			mons := win.ListMonitors()
-			for _, d := range updatedGroup.Docks {
-				if d.ID == dockID {
-					built := buildDockRuntimeState(updatedGroup.ID, d, mons, instByID, accLabels)
-					built.Active = false
-					return *built, nil
+		if len(groupDockSnapshots) > 0 {
+			if _, err := h.svc.store.ReplaceGroupDocks(groupID, groupDockSnapshots); err != nil {
+				return DockRuntimeState{}, err
+			}
+		} else {
+			updatedGroup, err := h.svc.store.UpdateDockConfig(groupID, dockID, DockConfigPatch{
+				Preset:        preset,
+				LayoutJSON:    layoutStr,
+				HasLayoutJSON: hasLayout,
+				AutoSwapFocus: opts.AutoSwapFocus,
+				PrimaryKeys:   opts.PrimaryKeys,
+				HasRect:       hasRect,
+				X:             rx,
+				Y:             ry,
+				W:             rw,
+				H:             rh,
+			})
+			if err != nil {
+				return DockRuntimeState{}, err
+			}
+			if !ok {
+				mons := win.ListMonitors()
+				for _, d := range updatedGroup.Docks {
+					if d.ID == dockID {
+						built := buildDockRuntimeState(updatedGroup.ID, d, mons, instByID, accLabels)
+						built.Active = false
+						return *built, nil
+					}
 				}
 			}
 		}
@@ -734,6 +871,7 @@ func (h *DockStateHub) DetachDockSlot(sourceDockID, accountID string, x, y, w, h
 	src.AccountIDs = nextIDs
 	src.PrimaryKeys = removeStringItem(src.PrimaryKeys, accountID)
 
+	srcGroupID := src.GroupID
 	srcName := src.Name
 	srcWorkArea := src.WorkArea
 	srcAutoSwap := src.AutoSwapFocus
@@ -771,6 +909,7 @@ func (h *DockStateHub) DetachDockSlot(sourceDockID, accountID string, x, y, w, h
 
 	newDock := &DockRuntimeState{
 		DockID:        newDockID,
+		GroupID:       srcGroupID,
 		Name:          accountLabel,
 		IsOrigin:      false,
 		OriginName:    srcName,
@@ -786,6 +925,10 @@ func (h *DockStateHub) DetachDockSlot(sourceDockID, accountID string, x, y, w, h
 	recomputeDockSlots(newDock, instByID, accLabels)
 	h.docks[newDockID] = newDock
 	h.order = append(h.order, newDockID)
+	if srcGroupID != "" {
+		h.groupDirty[srcGroupID] = true
+		h.ensureGroupMainDockLocked(srcGroupID)
+	}
 
 	out := cloneDockState(newDock)
 	h.populateOtherDocksLocked(&out)
@@ -865,6 +1008,10 @@ func (h *DockStateHub) MergeDockInto(sourceDockID, targetDockID, targetZone stri
 	recomputeDockSlots(dst, instByID, accLabels)
 	delete(h.docks, sourceDockID)
 	h.removeOrderLocked(sourceDockID)
+	if dst.GroupID != "" {
+		h.groupDirty[dst.GroupID] = true
+		h.ensureGroupMainDockLocked(dst.GroupID)
+	}
 	out := cloneDockState(dst)
 	h.populateOtherDocksLocked(&out)
 	sup := h.supervisor
@@ -944,8 +1091,12 @@ func (h *DockStateHub) CloseDockGame(ctx context.Context, dockID, accountID stri
 
 	if len(st.AccountIDs) == 0 {
 		sup := h.supervisor
+		gid := st.GroupID
 		delete(h.docks, dockID)
 		h.removeOrderLocked(dockID)
+		if gid != "" {
+			h.ensureGroupMainDockLocked(gid)
+		}
 		h.mu.Unlock()
 		if sup != nil {
 			sup.CloseDock(dockID)
@@ -1020,8 +1171,15 @@ func (h *DockStateHub) CloseDockRuntimeWithFallback(ctx context.Context, dockID 
 		accIDs = append(accIDs, fallbackAccIDs...)
 		pids = append(pids, fallbackPIDs...)
 	}
+	var closedGroupID string
+	if st, ok := h.docks[dockID]; ok {
+		closedGroupID = st.GroupID
+	}
 	delete(h.docks, dockID)
 	h.removeOrderLocked(dockID)
+	if closedGroupID != "" {
+		h.ensureGroupMainDockLocked(closedGroupID)
+	}
 	h.mu.Unlock()
 	if stopGames {
 		win.Logf("[dock] 关闭容器 dock=%s stopGames=true accounts=%d pids=%d", dockID, len(accIDs), len(pids))
@@ -1052,9 +1210,39 @@ func (h *DockStateHub) CloseAll() {
 	sup := h.supervisor
 	h.docks = make(map[string]*DockRuntimeState)
 	h.order = nil
+	h.groupDirty = make(map[string]bool)
 	h.mu.Unlock()
 	if sup != nil {
 		sup.CloseAll()
+	}
+}
+
+// ensureGroupMainDockLocked 确保同启动组内始终恰好有 1 个在线主容器承接统一保存入口。
+func (h *DockStateHub) ensureGroupMainDockLocked(groupID string) {
+	if groupID == "" {
+		return
+	}
+	var first *DockRuntimeState
+	for _, id := range h.order {
+		st, ok := h.docks[id]
+		if !ok || st.GroupID != groupID {
+			continue
+		}
+		if st.IsOrigin {
+			return
+		}
+		if first == nil {
+			first = st
+		}
+	}
+	if first != nil {
+		first.IsOrigin = true
+		first.OriginName = ""
+		for _, st := range h.docks {
+			if st.GroupID == groupID && st != first {
+				st.OriginName = first.Name
+			}
+		}
 	}
 }
 

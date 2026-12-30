@@ -277,18 +277,22 @@ func (s *Service) ApplyReleaseUpdate(forceUnverified bool) error {
 		return err
 	}
 
-	curExe, err := os.Executable()
+	targetExe, err := s.resolveUpdateTargetExe()
 	if err != nil {
 		dl.Reset()
-		return fmt.Errorf("定位当前可执行文件失败：%w", err)
+		return err
 	}
-	curExe = filepath.Clean(curExe)
-	oldPath := curExe + ".old"
+	targetExe = filepath.Clean(targetExe)
+	if err := os.MkdirAll(filepath.Dir(targetExe), 0o755); err != nil {
+		dl.Reset()
+		return fmt.Errorf("创建目标安装目录失败：%w", err)
+	}
+	oldPath := targetExe + ".old"
 	_ = os.Remove(oldPath)
 
-	hadCur := isRegularFile(curExe)
+	hadCur := isRegularFile(targetExe)
 	if hadCur {
-		if err := os.Rename(curExe, oldPath); err != nil {
+		if err := os.Rename(targetExe, oldPath); err != nil {
 			dl.Reset()
 			return fmt.Errorf("备份当前程序失败：%w", err)
 		}
@@ -296,18 +300,18 @@ func (s *Service) ApplyReleaseUpdate(forceUnverified bool) error {
 
 	rollback := func() {
 		if hadCur {
-			_ = os.Remove(curExe)
-			_ = os.Rename(oldPath, curExe)
+			_ = os.Remove(targetExe)
+			_ = os.Rename(oldPath, targetExe)
 		}
 		dl.Reset()
 	}
 
-	if err := moveReleaseFileAtomic(st.StagedPath, curExe); err != nil {
+	if err := moveReleaseFileAtomic(st.StagedPath, targetExe); err != nil {
 		rollback()
 		return fmt.Errorf("替换新版本程序失败：%w", err)
 	}
 
-	bundleTarget := curExe + ".sigstore.json"
+	bundleTarget := targetExe + ".sigstore.json"
 	if strings.TrimSpace(st.StagedBundlePath) != "" {
 		if err := copyReleaseFileAtomic(st.StagedBundlePath, bundleTarget); err != nil {
 			rollback()
@@ -318,6 +322,25 @@ func (s *Service) ApplyReleaseUpdate(forceUnverified bool) error {
 		_ = os.Remove(bundleTarget)
 	}
 
+	baseDir := s.store.BaseDir()
+	if SameFilePath(targetExe, ManagedExePath(baseDir)) {
+		meta := InstallMeta{
+			Version:           st.Version,
+			Build:             st.Build,
+			SHA256:            st.SHA256,
+			TrustedRepo:       release.TrustedRepo,
+			InstalledAt:       time.Now().UTC().Format(time.RFC3339),
+			WasOfficialOrigin: st.Provenance != nil && st.Provenance.Status == release.ProvenanceVerified,
+		}
+		if st.Provenance != nil {
+			meta.ProvenanceStatus = string(st.Provenance.Status)
+			meta.ProvenanceSummary = st.Provenance.Summary
+			meta.CommitSHA = st.Provenance.CommitSHA
+			meta.RunURL = st.Provenance.RunURL
+		}
+		_ = writeInstallMeta(baseDir, meta)
+	}
+
 	pending := st.Build
 	if _, cfgErr := s.UpdateReleaseState(nil, nil, &pending); cfgErr != nil {
 		win.Logf("[release] 记录待展示更新构建号失败: %v", cfgErr)
@@ -326,10 +349,10 @@ func (s *Service) ApplyReleaseUpdate(forceUnverified bool) error {
 	go func() {
 		// 延迟 180ms 确保 HTTP 200 响应顺利刷回前端，再执行无损退出与新版拉起（绝不关闭游戏进程）。
 		time.Sleep(180 * time.Millisecond)
-		RemoveCtlFile(s.store.BaseDir())
+		RemoveCtlFile(baseDir)
 		s.CloseRuntimeTools()
 		win.ReleaseSingleInstance()
-		if err := win.LaunchDetached(curExe); err != nil {
+		if err := win.LaunchDetached(targetExe); err != nil {
 			win.Logf("[release] 更新后启动新版本失败: %v", err)
 		}
 		os.Exit(0)
@@ -346,6 +369,10 @@ func (s *Service) CleanupStaleUpdateFiles() {
 	}
 	if s == nil || s.store == nil {
 		return
+	}
+	managed := ManagedExePath(s.store.BaseDir())
+	for _, p := range []string{managed + ".old", managed + ".tmp"} {
+		removeFileWithRetry(p, 5, 200*time.Millisecond)
 	}
 	updatesDir := filepath.Join(s.store.BaseDir(), "updates")
 	entries, err := os.ReadDir(updatesDir)

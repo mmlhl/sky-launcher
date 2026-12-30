@@ -177,6 +177,20 @@ func handleCreateLauncherShortcut(hooks Hooks) http.HandlerFunc {
 	}
 }
 
+func handleGetInstallStatus(hooks Hooks) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if hooks.GetInstallStatus == nil {
+			writeJSON(w, http.StatusNotImplemented, Response{OK: false, Code: "ERR_INTERNAL", Error: "unconfigured"})
+			return
+		}
+		writeJSON(w, http.StatusOK, Response{OK: true, Data: hooks.GetInstallStatus()})
+	}
+}
+
+func handleUpdateInstallMode(hooks Hooks) http.HandlerFunc {
+	return handleRawJSONHook(func() func(json.RawMessage) (any, error) { return hooks.UpdateInstallMode })
+}
+
 func handleAcceptAgreement(hooks Hooks) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if hooks.AcceptAgreement == nil {

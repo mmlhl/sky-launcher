@@ -443,6 +443,7 @@ export interface DockSlotInfo {
 export interface DockSavedLayout {
   version?: number;
   preset?: string;
+  base_preset?: string;
   top?: number;
   right?: number;
   top_collapsed?: boolean;
@@ -475,6 +476,7 @@ export interface DockState {
   is_origin?: boolean;
   origin_name?: string;
   merge_hint?: string;
+  group_dirty?: boolean;
   other_docks?: DockPeerSummary[];
   slots: DockSlotInfo[];
 }
@@ -486,6 +488,7 @@ export interface DockSavePayload {
   auto_swap_focus: boolean;
   primary_keys: string[];
   layout_json: string;
+  persist?: boolean;
 }
 
 export interface BackupSummary {
@@ -500,6 +503,40 @@ export interface BackupSummary {
 export interface ShortcutResult {
   path: string;
   name: string;
+}
+
+export type InstallMode = "" | "managed" | "portable";
+export type InstallOlderAction = "" | "launch_managed";
+export type InstallNewerAction = "" | "auto_replace";
+
+export interface InstallStatusView {
+  install_mode: InstallMode | string;
+  older_action: InstallOlderAction | string;
+  newer_action: InstallNewerAction | string;
+  current_exe: string;
+  managed_path: string;
+  is_managed: boolean;
+  managed_exists: boolean;
+  managed_version?: string;
+  managed_build?: number;
+  is_dev_build: boolean;
+  in_volatile_dir: boolean;
+  launcher_shortcut_exists: boolean;
+  launcher_shortcut_path?: string;
+  launcher_shortcut_target?: string;
+  launcher_shortcut_stale: boolean;
+  expected_shortcut_target: string;
+}
+
+export interface InstallModeUpdateRequest {
+  mode?: InstallMode;
+  older_action?: InstallOlderAction;
+  newer_action?: InstallNewerAction;
+  reset_remembered?: boolean;
+  migrate_now?: boolean;
+  launch_migrated?: boolean;
+  update_shortcut?: boolean;
+  clean_managed?: boolean;
 }
 
 export interface StorageStats {
@@ -585,6 +622,14 @@ export function createGroupShortcut(groupId: string): Promise<ShortcutResult> {
 
 export function createLauncherShortcut(): Promise<ShortcutResult> {
   return apiPost<ShortcutResult>("/api/shortcuts/launcher", {});
+}
+
+export function getInstallStatus(): Promise<InstallStatusView> {
+  return apiGet<InstallStatusView>("/api/install/status");
+}
+
+export function updateInstallMode(req: InstallModeUpdateRequest): Promise<InstallStatusView> {
+  return apiPost<InstallStatusView>("/api/install/mode", req);
 }
 
 export function acceptAgreement(): Promise<AppConfig> {

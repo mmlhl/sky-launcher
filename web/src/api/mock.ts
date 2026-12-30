@@ -10,6 +10,8 @@ import type {
   ChannelBinding,
   DuplicateRef,
   FactoryResetResult,
+  InstallModeUpdateRequest,
+  InstallStatusView,
   LaunchOptions,
   LaunchResult,
   LayoutPlanResult,
@@ -81,6 +83,25 @@ let mockReleaseDownloadState: ReleaseDownloadState = {
 };
 
 let mockWindowZoomed = false;
+
+const mockInstallStatus: InstallStatusView = {
+  install_mode: "managed",
+  older_action: "",
+  newer_action: "",
+  current_exe: "C:\\ProgramData\\SkyLauncher\\bin\\sky-launcher.exe",
+  managed_path: "C:\\ProgramData\\SkyLauncher\\bin\\sky-launcher.exe",
+  is_managed: true,
+  managed_exists: true,
+  managed_version: "0.1.0",
+  managed_build: 0,
+  is_dev_build: false,
+  in_volatile_dir: false,
+  launcher_shortcut_exists: true,
+  launcher_shortcut_path: "%USERPROFILE%\\Desktop\\Sky Launcher.lnk",
+  launcher_shortcut_target: "C:\\ProgramData\\SkyLauncher\\bin\\sky-launcher.exe",
+  launcher_shortcut_stale: false,
+  expected_shortcut_target: "C:\\ProgramData\\SkyLauncher\\bin\\sky-launcher.exe"
+};
 
 let mockAccounts: Account[] = [
   {
@@ -1139,6 +1160,10 @@ export async function handleMockRequest(method: string, path: string, body?: unk
     return res;
   }
   if (path === "/api/shortcuts/launcher" && method === "POST") {
+    mockInstallStatus.launcher_shortcut_exists = true;
+    mockInstallStatus.launcher_shortcut_path = "C:\\Users\\Demo\\Desktop\\Sky Launcher.lnk";
+    mockInstallStatus.launcher_shortcut_target = mockInstallStatus.expected_shortcut_target;
+    mockInstallStatus.launcher_shortcut_stale = false;
     const res: ShortcutResult = {
       path: "C:\\Users\\Demo\\Desktop\\Sky Launcher.lnk",
       name: "Sky Launcher.lnk"
@@ -1155,6 +1180,59 @@ export async function handleMockRequest(method: string, path: string, body?: unk
   }
 
   const cleanPath = path.split("?")[0];
+  if (cleanPath === "/api/install/status" && method === "GET") {
+    return { ...mockInstallStatus };
+  }
+  if (cleanPath === "/api/install/mode" && method === "POST") {
+    const req = (body || {}) as InstallModeUpdateRequest;
+    if (req.mode !== undefined) {
+      mockInstallStatus.install_mode = req.mode;
+    }
+    if (req.older_action !== undefined) {
+      mockInstallStatus.older_action = req.older_action;
+    }
+    if (req.newer_action !== undefined) {
+      mockInstallStatus.newer_action = req.newer_action;
+    }
+    if (req.reset_remembered) {
+      mockInstallStatus.older_action = "";
+      mockInstallStatus.newer_action = "";
+    }
+    if (req.migrate_now) {
+      mockInstallStatus.install_mode = "managed";
+      mockInstallStatus.managed_exists = true;
+      mockInstallStatus.managed_version = mockConfig.app_version || "0.1.0";
+      mockInstallStatus.managed_build = mockConfig.app_build || 0;
+      if (req.launch_migrated) {
+        mockInstallStatus.current_exe = mockInstallStatus.managed_path;
+        mockInstallStatus.is_managed = true;
+        mockInstallStatus.in_volatile_dir = false;
+      }
+    }
+    if (req.clean_managed) {
+      mockInstallStatus.managed_exists = false;
+      mockInstallStatus.managed_version = undefined;
+      mockInstallStatus.managed_build = undefined;
+    }
+    // 依据运行模式刷新预期快捷方式目标与过时状态
+    mockInstallStatus.expected_shortcut_target =
+      mockInstallStatus.install_mode === "portable"
+        ? mockInstallStatus.current_exe
+        : mockInstallStatus.managed_path;
+    if (req.update_shortcut) {
+      mockInstallStatus.launcher_shortcut_exists = true;
+      if (!mockInstallStatus.launcher_shortcut_path) {
+        mockInstallStatus.launcher_shortcut_path = "C:\\Users\\Demo\\Desktop\\Sky Launcher.lnk";
+      }
+      mockInstallStatus.launcher_shortcut_target = mockInstallStatus.expected_shortcut_target;
+      mockInstallStatus.launcher_shortcut_stale = false;
+    } else {
+      mockInstallStatus.launcher_shortcut_stale =
+        mockInstallStatus.launcher_shortcut_exists &&
+        mockInstallStatus.launcher_shortcut_target !== mockInstallStatus.expected_shortcut_target;
+    }
+    return { ...mockInstallStatus };
+  }
   if (cleanPath === "/api/release/check" && method === "POST") {
     const res: ReleaseCheckResult = {
       has_update: false,

@@ -12,6 +12,7 @@ defineProps<{
   zoneBadge?: string;
   editMode: boolean;
   primary: boolean;
+  active?: boolean;
   canPromote: boolean;
   canDetach: boolean;
   busy: boolean;
@@ -30,8 +31,9 @@ const { t } = useI18n();
 </script>
 
 <template>
-  <div class="slot-card" :class="{ editing: editMode, primary }">
+  <div class="slot-card" :class="{ editing: editMode, primary, active }">
     <div class="slot-head" @mousedown.prevent @click="emit('focus', slot)">
+      <span v-if="active" class="slot-active-dot" />
       <ChannelIcon v-if="slot.channel" :channel="slot.channel" :size="12" class="slot-ch-ico" />
       <span class="slot-name ellipsis">
         <template v-if="editMode">{{ zoneBadge || `#${index + 1}` }} · </template>{{ slot.label }}
@@ -97,6 +99,10 @@ const { t } = useI18n();
 .slot-card.primary {
   border-color: rgba(216, 180, 124, 0.24);
 }
+.slot-card.active {
+  border-color: var(--acc);
+  box-shadow: 0 0 0 1px rgba(216, 180, 124, 0.26);
+}
 .slot-card.editing {
   border-style: dashed;
   border-color: rgba(216, 180, 124, 0.36);
@@ -113,9 +119,26 @@ const { t } = useI18n();
   background: #141418;
   border-bottom: 1px solid var(--line);
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
 }
 .slot-head:hover {
   background: #19191f;
+}
+.slot-card.active .slot-head {
+  background: linear-gradient(90deg, rgba(216, 180, 124, 0.34) 0%, rgba(216, 180, 124, 0.16) 100%);
+  border-bottom-color: rgba(216, 180, 124, 0.55);
+}
+.slot-card.active .slot-head:hover {
+  background: linear-gradient(90deg, rgba(216, 180, 124, 0.42) 0%, rgba(216, 180, 124, 0.22) 100%);
+}
+
+.slot-active-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #f6d598;
+  box-shadow: 0 0 6px rgba(246, 213, 152, 0.85);
 }
 
 .slot-name {
@@ -125,6 +148,13 @@ const { t } = useI18n();
   font-weight: 500;
   color: var(--tx);
   line-height: 1;
+}
+.slot-card.active .slot-name {
+  color: #fbe8c5;
+  font-weight: 600;
+}
+.slot-card.active .slot-ch-ico {
+  color: #f6d598;
 }
 
 .slot-ch-ico {

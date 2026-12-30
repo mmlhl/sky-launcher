@@ -14,4 +14,4 @@
 | `internal/runtime` | runtime 负责游戏镜像隔离、无 Steam PE 桩生成、动态 RVA 定位、抢先 Hook 与并发冷启动调度。 约束：禁止依赖 core、auth、ui 或 feature/*。 | `internal/platform/win` |
 | `internal/tunnel` | tunnel 提供可插拔的加速隧道与实例网络出口抽象。 一期默认挂载 NoopProvider，后续接入自建代理/TUN 内核时无需修改 core 与 runtime 主流程。 | 无 |
 | `internal/ui` | ui 提供本地 HTTP 控制面 API 与 go:embed 前端静态资源服务。 约束：只通过 Hooks 回调获取能力，严禁导入 core 或任何 feature/*。 | 无 |
-| `web/src` | Vue 3 + TypeScript + Naive UI 前端工程（共 40 个源码文件） | `/api/*` |
+| `web/src` | Vue 3 + TypeScript + Naive UI 前端工程（共 41 个源码文件） | `/api/*` |
