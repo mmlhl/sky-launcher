@@ -30,8 +30,16 @@ func TestShortcutCreateAndReadTarget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadShortcutTarget 失败: %v", err)
 	}
-	if !strings.EqualFold(filepath.Clean(got), filepath.Clean(targetPath)) {
-		t.Fatalf("读回的目标路径不一致: got=%q want=%q", got, targetPath)
+	normGot := filepath.Clean(got)
+	if resolved, rErr := filepath.EvalSymlinks(normGot); rErr == nil {
+		normGot = filepath.Clean(resolved)
+	}
+	normWant := filepath.Clean(targetPath)
+	if resolved, rErr := filepath.EvalSymlinks(normWant); rErr == nil {
+		normWant = filepath.Clean(resolved)
+	}
+	if !strings.EqualFold(normGot, normWant) {
+		t.Fatalf("读回的目标路径不一致: got=%q (norm=%q) want=%q (norm=%q)", got, normGot, targetPath, normWant)
 	}
 
 	missingLink := filepath.Join(dir, "not-exists.lnk")
