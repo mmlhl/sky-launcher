@@ -236,6 +236,9 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 	if cfg.SilentTimeoutSec <= 0 {
 		cfg.SilentTimeoutSec = 12
 	}
+	if cfg.Silent && strings.EqualFold(cfg.Channel, "Facebook") && cfg.SilentTimeoutSec < 18 {
+		cfg.SilentTimeoutSec = 18
+	}
 	if cfg.TimeoutSec <= 0 {
 		cfg.TimeoutSec = 180
 	}
@@ -402,7 +405,7 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 		atomic.StorePointer(&st.wvPtr, wv)
 	}
 
-	chromium.Init(oauthInitScript())
+	chromium.Init(oauthInitScript(cfg.Channel, cfg.Silent))
 	chromium.Navigate("https://live.radiance.thatgamecompany.com/account/auth/oauth_signin?type=" + url.QueryEscape(cfg.Channel) + "&token=")
 
 	if cfg.Silent {
@@ -456,8 +459,90 @@ func RunOAuthWindow(cfg OAuthWindowConfig) (string, error) {
 	return resultJSON, retErr
 }
 
-func oauthInitScript() string {
-	return `
+func oauthInitScript(channel string, silent bool) string {
+	fbSilentConfirm := ""
+	if silent && strings.EqualFold(strings.TrimSpace(channel), "Facebook") {
+		// Facebook v24.0 OAuth 即使已登录且已授权过，仍会在 dialog/oauth 或 privacy/consent/gdp 展示「以 XXX 身份继续」确认页。
+		// 仅在静默续期模式下、确认页面不存在账密/二次验证输入框且位于授权确认路径时，纯 DOM 自动点击一次继续按钮（不触碰 chrome.webview）。
+		fbSilentConfirm = `
+(function() {
+  var host = (location.hostname || "").toLowerCase();
+  if (host !== "facebook.com" && host.slice(-13) !== ".facebook.com") return;
+  var path = (location.pathname || "").toLowerCase();
+  var isConsentPath = path.indexOf("/dialog/oauth") >= 0 || path.indexOf("/privacy/consent/gdp") >= 0;
+  if (!isConsentPath) return;
+  if (path.indexOf("/login") >= 0 || path.indexOf("/checkpoint") >= 0 || path.indexOf("/two_step") >= 0) return;
+
+  var clicked = false;
+  var tries = 0;
+  var confirmPatterns = [
+    /^以.+身份继续$/,
+    /^以.+身分繼續$/,
+    /^继续$/,
+    /^繼續$/,
+    /^continue as /i,
+    /^continue$/i,
+    /^.+としてログイン$/,
+    /^.+님으로 계속$/
+  ];
+
+  function matchesConfirm(text) {
+    var s = (text || "").replace(/\s+/g, " ").trim();
+    if (!s || s.length > 64) return false;
+    for (var i = 0; i < confirmPatterns.length; i++) {
+      if (confirmPatterns[i].test(s)) return true;
+    }
+    return false;
+  }
+
+  function isVisible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    var r = el.getBoundingClientRect();
+    return r.width > 20 && r.height > 16;
+  }
+
+  function findConfirmButton() {
+    if (document.querySelector('input[type="password"], input[name="pass"], input[name="email"], input[name="approvals_code"]')) {
+      return null;
+    }
+    var legacy = document.querySelector('button[name="__CONFIRM__"], input[name="__CONFIRM__"]');
+    if (legacy && isVisible(legacy) && !legacy.disabled) return legacy;
+
+    var nodes = document.querySelectorAll('div[role="button"], button, span[role="button"]');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (!isVisible(el)) continue;
+      if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
+      var label = el.getAttribute("aria-label") || "";
+      if (matchesConfirm(label)) return el;
+    }
+    for (var j = 0; j < nodes.length; j++) {
+      var el2 = nodes[j];
+      if (!isVisible(el2)) continue;
+      if (el2.getAttribute("aria-disabled") === "true" || el2.disabled) continue;
+      if (matchesConfirm(el2.innerText || el2.textContent || "")) return el2;
+    }
+    return null;
+  }
+
+  var timer = setInterval(function() {
+    if (clicked) { clearInterval(timer); return; }
+    tries++;
+    var btn = findConfirmButton();
+    if (btn) {
+      clicked = true;
+      clearInterval(timer);
+      setTimeout(function() {
+        try { btn.click(); } catch (e) {}
+      }, 550);
+      return;
+    }
+    if (tries > 60) clearInterval(timer);
+  }, 250);
+})();
+`
+	}
+	return fbSilentConfirm + `
 (function() {
   // 仅在 TGC 中转与回调域名执行，不在 Facebook/Google 等第三方登录页触发任何 DOM 或 window.chrome.webview 访问，降低风控特征。
   if (location.hostname !== "live.radiance.thatgamecompany.com") return;

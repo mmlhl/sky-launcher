@@ -21,8 +21,18 @@ func TestOAuthFacebookAntiRiskGuards(t *testing.T) {
 	if isAntiBotCookie("c_user") || isAntiBotCookie("CASTGC") {
 		t.Errorf("正常登录会话 Cookie 不应被误判为风控 Cookie")
 	}
-	script := oauthInitScript()
+	script := oauthInitScript("Facebook", false)
 	if !strings.Contains(script, `location.hostname !== "live.radiance.thatgamecompany.com"`) {
 		t.Fatalf("oauthInitScript 缺少 TGC 域名隔离守卫，可能向第三方登录页暴露 WebView2 桥接")
+	}
+	if strings.Contains(script, "/privacy/consent/gdp") {
+		t.Fatalf("非静默模式不应注入 Facebook 自动确认脚本")
+	}
+	if strings.Contains(oauthInitScript("Google", true), "/privacy/consent/gdp") {
+		t.Fatalf("非 Facebook 渠道静默模式不应注入 Facebook 自动确认脚本")
+	}
+	fbSilent := oauthInitScript("Facebook", true)
+	if !strings.Contains(fbSilent, "/privacy/consent/gdp") || !strings.Contains(fbSilent, `input[type="password"]`) {
+		t.Fatalf("Facebook 静默模式缺少授权确认自动继续逻辑或密码框安全守卫")
 	}
 }

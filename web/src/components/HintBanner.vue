@@ -123,11 +123,7 @@ function dismissCurrent() {
 
 <style scoped>
 .hint-anchor {
-  position: fixed;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 50;
+  position: relative;
   max-width: min(620px, calc(100vw - 120px));
   pointer-events: none;
 }
@@ -295,6 +291,6 @@ function dismissCurrent() {
 .hint-slide-enter-from,
 .hint-slide-leave-to {
   opacity: 0;
-  transform: translateX(-50%) translateY(-8px);
+  transform: translateY(-8px);
 }
 </style>
