@@ -94,14 +94,13 @@ const { t } = useI18n();
   border-radius: 6px;
   background: #101012;
   overflow: hidden;
-  transition: border-color 0.14s ease;
+  transition: border-color 0.24s cubic-bezier(0.4, 0, 0.2, 1);
 }
 .slot-card.primary {
-  border-color: rgba(216, 180, 124, 0.24);
+  border-color: rgba(216, 180, 124, 0.2);
 }
 .slot-card.active {
-  border-color: var(--acc);
-  box-shadow: 0 0 0 1px rgba(216, 180, 124, 0.26);
+  border-color: rgba(216, 180, 124, 0.48);
 }
 .slot-card.editing {
   border-style: dashed;
@@ -119,17 +118,17 @@ const { t } = useI18n();
   background: #141418;
   border-bottom: 1px solid var(--line);
   cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  transition: background-color 0.24s cubic-bezier(0.4, 0, 0.2, 1), border-color 0.24s cubic-bezier(0.4, 0, 0.2, 1);
 }
 .slot-head:hover {
   background: #19191f;
 }
 .slot-card.active .slot-head {
-  background: linear-gradient(90deg, rgba(216, 180, 124, 0.34) 0%, rgba(216, 180, 124, 0.16) 100%);
-  border-bottom-color: rgba(216, 180, 124, 0.55);
+  background: linear-gradient(90deg, rgba(216, 180, 124, 0.24) 0%, rgba(216, 180, 124, 0.1) 100%);
+  border-bottom-color: rgba(216, 180, 124, 0.38);
 }
 .slot-card.active .slot-head:hover {
-  background: linear-gradient(90deg, rgba(216, 180, 124, 0.42) 0%, rgba(216, 180, 124, 0.22) 100%);
+  background: linear-gradient(90deg, rgba(216, 180, 124, 0.3) 0%, rgba(216, 180, 124, 0.14) 100%);
 }
 
 .slot-active-dot {
@@ -237,7 +236,7 @@ const { t } = useI18n();
 .slot-snapshot {
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: cover;
   display: block;
 }
 .slot-hole-hint {

@@ -63,6 +63,8 @@ const (
 	dockGwHwndNext          = 2
 	dockGwHwndPrev          = 3
 	dockGwOwner             = 4
+	dockHwndTopmost         = ^uintptr(0)     // (HWND)-1
+	dockHwndNoTopmost       = ^uintptr(0) - 1 // (HWND)-2
 	dockRdwInvalidate       = 0x0001
 	dockRdwAllChildren      = 0x0080
 	dockRdwFrame            = 0x0400
@@ -71,7 +73,7 @@ const (
 	dockWmDestroy           = 0x0002
 	dockSizeMinimized       = 1
 	dockSubclassID          = 0x444F434B // "DOCK"
-	dockThumbMaxWidth       = 800
+	dockThumbMaxWidth       = 960
 	dockThumbTimeout        = 180 * time.Millisecond
 
 	dockCoinitApartmentThreaded = 0x2
@@ -120,6 +122,9 @@ type dockHostRuntime struct {
 	wv                 webview2.WebView
 	dockID             string
 	coverMode          bool
+	swapAnimating      bool
+	swapAnimSeq        uint64
+	swapTracks         []dockSwapTrack
 	minimized          bool
 	minimizedAt        time.Time
 	dragBusy           bool
@@ -667,6 +672,10 @@ func dockTaskbarSetSync(hwnd uintptr, hide bool) {
 
 func (rt *dockHostRuntime) syncSlots(cssW, cssH float64, slots []WebDockSlot) {
 	rt.mu.Lock()
+	if rt.swapAnimating {
+		rt.mu.Unlock()
+		return
+	}
 	hwnd := rt.hwnd
 	minimized := rt.minimized
 	cover := rt.coverMode
@@ -1202,9 +1211,9 @@ func (rt *dockHostRuntime) startZOrderWatch() {
 }
 
 // captureAndPushSnapshots 抓取当前所有可见游戏窗口最新画面并推送给前端占位，防止下拉菜单或拖动瞬间黑屏。
-func (rt *dockHostRuntime) captureAndPushSnapshots() {
+// captureVisibleSnapshots 并发抓取当前所有可见游戏窗口的离屏快照，供拖拽缩放与换位动效复用。
+func (rt *dockHostRuntime) captureVisibleSnapshots() map[string]string {
 	rt.mu.Lock()
-	wv := rt.wv
 	items := make([]dockAttachedSlot, 0, len(rt.slots))
 	for _, sl := range rt.slots {
 		if sl.visible && sl.hwnd != 0 && dockAlive(sl.hwnd) {
@@ -1212,8 +1221,8 @@ func (rt *dockHostRuntime) captureAndPushSnapshots() {
 		}
 	}
 	rt.mu.Unlock()
-	if len(items) == 0 || wv == nil {
-		return
+	if len(items) == 0 {
+		return map[string]string{}
 	}
 	hwnds := make([]uintptr, 0, len(items))
 	pidByHwnd := make(map[uintptr]uint32, len(items))
@@ -1234,6 +1243,17 @@ func (rt *dockHostRuntime) captureAndPushSnapshots() {
 		}
 		snaps[key] = url
 	}
+	return snaps
+}
+
+func (rt *dockHostRuntime) captureAndPushSnapshots() {
+	rt.mu.Lock()
+	wv := rt.wv
+	rt.mu.Unlock()
+	if wv == nil {
+		return
+	}
+	snaps := rt.captureVisibleSnapshots()
 	if len(snaps) > 0 {
 		if raw, err := json.Marshal(snaps); err == nil {
 			js := "window.__dockSetSnapshots && window.__dockSetSnapshots(" + string(raw) + ")"
@@ -1246,10 +1266,16 @@ func (rt *dockHostRuntime) captureAndPushSnapshots() {
 
 // setCover 开关盖住模式：开启时先截帧占位再把容器提到最前显示 HTML 菜单/弹窗，关闭时恢复游戏在容器上方。
 func (rt *dockHostRuntime) setCover(on bool) {
+	if on {
+		rt.cancelSwapAnim()
+	}
 	rt.mu.Lock()
 	alreadyCover := rt.coverMode
 	dragging := rt.dragBusy
 	rt.coverMode = on
+	if !on {
+		rt.swapAnimating = false
+	}
 	hwnd := rt.hwnd
 	wv := rt.wv
 	rt.mu.Unlock()
@@ -1263,6 +1289,7 @@ func (rt *dockHostRuntime) setCover(on bool) {
 		procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
 		return
 	}
+	rt.cancelSwapAnim()
 	rt.syncZOrderLead(0, false)
 	if !dragging && wv != nil {
 		wv.Dispatch(func() {
@@ -1295,48 +1322,11 @@ func (rt *dockHostRuntime) notifyNativeMotion(moving bool) {
 func (rt *dockHostRuntime) beginLiveResize() {
 	rt.mu.Lock()
 	hwnd := rt.hwnd
-	wv := rt.wv
-	items := make([]dockAttachedSlot, 0, len(rt.slots))
-	for _, sl := range rt.slots {
-		if sl.visible && sl.hwnd != 0 && dockAlive(sl.hwnd) {
-			items = append(items, sl)
-		}
-	}
 	rt.mu.Unlock()
 	if hwnd == 0 {
 		return
 	}
-
-	if len(items) > 0 && wv != nil {
-		hwnds := make([]uintptr, 0, len(items))
-		pidByHwnd := make(map[uintptr]uint32, len(items))
-		for _, sl := range items {
-			hwnds = append(hwnds, sl.hwnd)
-			pidByHwnd[sl.hwnd] = sl.pid
-		}
-		thumbs := CaptureWindowThumbs(hwnds, dockThumbMaxWidth, dockThumbTimeout)
-		snaps := make(map[string]string, len(thumbs))
-		for h, url := range thumbs {
-			if url == "" {
-				continue
-			}
-			pid := pidByHwnd[h]
-			key := strconv.FormatUint(uint64(pid), 10)
-			if pid == 0 {
-				key = strconv.FormatUint(uint64(h), 10)
-			}
-			snaps[key] = url
-		}
-		if len(snaps) > 0 {
-			if raw, err := json.Marshal(snaps); err == nil {
-				js := "window.__dockSetSnapshots && window.__dockSetSnapshots(" + string(raw) + ")"
-				wv.Dispatch(func() {
-					wv.Eval(js)
-				})
-			}
-		}
-	}
-
+	rt.captureAndPushSnapshots()
 	rt.setCover(true)
 	rt.notifyNativeMotion(true)
 }
@@ -1468,6 +1458,7 @@ func (rt *dockHostRuntime) panAttachedGames(newWinX, newWinY int32) {
 }
 
 func (rt *dockHostRuntime) startDrag() {
+	rt.cancelSwapAnim()
 	rt.mu.Lock()
 	if rt.dragBusy || rt.hwnd == 0 {
 		rt.mu.Unlock()
@@ -1557,6 +1548,7 @@ func (rt *dockHostRuntime) startDrag() {
 }
 
 func (rt *dockHostRuntime) startResize(edge string) {
+	rt.cancelSwapAnim()
 	var top, bottom, left, right bool
 	for _, c := range edge {
 		switch c {
@@ -1685,9 +1677,13 @@ func (rt *dockHostRuntime) focusGame(pid uint32) {
 	procSetForeground.Call(target)
 	rt.syncZOrderLead(target, true)
 	// WebView2 在点击 HTML 标题栏的 mouseup 瞬间可能把焦点拉回容器底窗，补一次短延迟归位确保游戏始终在容器上方。
+	// 若期间已进入换位动效盖住态，则交给 setSwapCover(false) 在落位时统一归位，避免中途强行抢层。
 	go func(h uintptr) {
 		time.Sleep(45 * time.Millisecond)
-		if dockAlive(h) {
+		rt.mu.Lock()
+		busy := rt.coverMode || rt.swapAnimating || rt.minimized
+		rt.mu.Unlock()
+		if !busy && dockAlive(h) {
 			procSetForeground.Call(h)
 			rt.syncZOrderLead(h, true)
 		}
@@ -1701,6 +1697,7 @@ func (rt *dockHostRuntime) focusGame(pid uint32) {
 }
 
 func (rt *dockHostRuntime) minimizeWindow() {
+	rt.cancelSwapAnim()
 	// 最小化前先缓存在屏游戏合成画面，确保最小化后悬停任务栏预览依然可见游戏画面。
 	rt.cacheTaskbarPreviewBeforeMinimize()
 	rt.mu.Lock()
@@ -1782,6 +1779,7 @@ func (rt *dockHostRuntime) getWindowRectInfo() WebDockRect {
 
 // releaseAllTracked 恢复全部纳管游戏的窗口边框与任务栏入口。
 func (rt *dockHostRuntime) releaseAllTracked() {
+	rt.cancelSwapAnim()
 	rt.mu.Lock()
 	slots := append([]dockAttachedSlot(nil), rt.slots...)
 	minimized := rt.minimized
@@ -1916,6 +1914,7 @@ var dockHostSubclassCb = syscall.NewCallback(func(hwnd, msg, wparam, lparam, _id
 			active := wparam&0xFFFF != 0
 			rt.mu.Lock()
 			cover := rt.coverMode
+			swapping := rt.swapAnimating
 			minimized := rt.minimized
 			dragBusy := rt.dragBusy
 			wv := rt.wv
@@ -1925,7 +1924,7 @@ var dockHostSubclassCb = syscall.NewCallback(func(hwnd, msg, wparam, lparam, _id
 			}
 			rt.mu.Unlock()
 			if !active {
-				if cover {
+				if cover && !swapping {
 					rt.setCover(false)
 					if wv != nil {
 						wv.Dispatch(func() {
@@ -2068,6 +2067,7 @@ var dockHostFgHookCb = syscall.NewCallback(func(_hook, event, fgHwnd, idObject, 
 	}
 	sl := rt.slots[idx]
 	cover := rt.coverMode
+	swapping := rt.swapAnimating
 	minimized := rt.minimized
 	minAt := rt.minimizedAt
 	hwnd := rt.hwnd
@@ -2088,7 +2088,9 @@ var dockHostFgHookCb = syscall.NewCallback(func(_hook, event, fgHwnd, idObject, 
 		if pid != 0 {
 			rt.lastFocusedPID = pid
 		}
-		rt.coverMode = false
+		if !swapping {
+			rt.coverMode = false
+		}
 	}
 	rt.mu.Unlock()
 
@@ -2118,10 +2120,13 @@ var dockHostFgHookCb = syscall.NewCallback(func(_hook, event, fgHwnd, idObject, 
 		rt.coverMode = false
 		rt.mu.Unlock()
 	}
-	if cover && wv != nil {
+	if cover && !swapping && wv != nil {
 		wv.Dispatch(func() {
 			wv.Eval("window.__dockCloseMenus && window.__dockCloseMenus()")
 		})
+	}
+	if swapping {
+		return 0
 	}
 	byUserClick := dockActivatedByUserClick(fgHwnd)
 	// 若为用户点击触发潜在自动切主位，避免先用旧小矩形下发异步 SetWindowPos 与即将到来的新大主区尺寸产生竞态。
@@ -2246,6 +2251,9 @@ func RunDockWebView(opts WebDockOptions) error {
 
 	_ = wv.Bind("__dockSyncSlots", func(cssW, cssH float64, slots []WebDockSlot) {
 		rt.syncSlots(cssW, cssH, slots)
+	})
+	_ = wv.Bind("__dockSyncSlotsAnimated", func(cssW, cssH float64, slots []WebDockSlot, focusPid uint32) {
+		rt.syncSlotsAnimated(cssW, cssH, slots, focusPid)
 	})
 	_ = wv.Bind("__dockStartDrag", func() {
 		rt.startDrag()

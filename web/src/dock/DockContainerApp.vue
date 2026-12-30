@@ -83,6 +83,7 @@ declare global {
     __dockOnNativeRestore?: () => void;
     __dockSetCover?: (on: boolean) => void;
     __dockSyncSlots?: (cssW: number, cssH: number, slots: DockSlotSyncPayload[]) => void;
+    __dockSyncSlotsAnimated?: (cssW: number, cssH: number, slots: DockSlotSyncPayload[], focusPid: number) => void;
     __dockClose?: () => void;
     __dockCloseWithGames?: () => void;
     __dockFocusGame?: (pid: number) => void;
@@ -280,10 +281,10 @@ function snapshotUrl(slot: DockSlotInfo): string {
   return raw.startsWith("data:") ? raw : `data:image/jpeg;base64,${raw}`;
 }
 
-let promoteResyncTimer: number | undefined;
-
-function promotePrimary(key: string, markEdited = editMode.value) {
+function promotePrimary(key: string, markEdited = editMode.value, focusPid?: number) {
   if (!key) return;
+  const targetSlot = slotMap.value.get(key);
+  const resolvedPid = focusPid ?? targetSlot?.pid ?? 0;
   if (markEdited) {
     freezeCustomZones();
     layoutEdited.value = true;
@@ -313,25 +314,23 @@ function promotePrimary(key: string, markEdited = editMode.value) {
     }
   }
   void nextTick(() => {
-    scheduleSyncSlots();
+    syncSlotsNow(true, resolvedPid);
     if (markEdited) void syncSecondaryDraft();
-    if (promoteResyncTimer) clearTimeout(promoteResyncTimer);
-    promoteResyncTimer = window.setTimeout(() => {
-      promoteResyncTimer = undefined;
-      scheduleSyncSlots();
-    }, 90);
   });
 }
 
 function onSlotHeaderClick(slot: DockSlotInfo) {
   (document.activeElement as HTMLElement | null)?.blur?.();
+  const willSwap = autoSwapFocus.value && !isPrimary(slot.account_id);
   if (slot.pid) {
     activePid.value = slot.pid;
-    window.__dockFocusGame?.(slot.pid);
+    if (!willSwap) {
+      window.__dockFocusGame?.(slot.pid);
+    }
   }
   window.__dockFocusSlot?.(slot.pid || 0, slot.key || slot.account_id);
-  if (autoSwapFocus.value && !isPrimary(slot.account_id)) {
-    promotePrimary(slot.account_id, false);
+  if (willSwap) {
+    promotePrimary(slot.account_id, false, slot.pid || 0);
   }
 }
 
@@ -365,7 +364,7 @@ function resetLayout() {
   topCollapsed.value = base.topCollapsed;
   rightCollapsed.value = base.rightCollapsed;
   layoutEdited.value = false;
-  scheduleSyncSlots();
+  void nextTick(() => syncSlotsNow(true, activePid.value || 0));
   toast.info(t("dock.resetOk"));
 }
 
@@ -786,35 +785,47 @@ function startSplitterDrag(axis: "top" | "right", ev: MouseEvent) {
 
 // ---- ResizeObserver 同步槽位矩形（含折叠隐藏槽位，供宿主保持渲染并贴合容器） ----
 let syncRaf = 0;
+function syncSlotsNow(animated = false, focusPid = 0) {
+  if (syncRaf) {
+    cancelAnimationFrame(syncRaf);
+    syncRaf = 0;
+  }
+  const els = document.querySelectorAll<HTMLElement>(".slot-viewport[data-slot-pid]");
+  const visibleMap = new Map<string, DOMRect>();
+  els.forEach((el) => {
+    const key = el.dataset.slotKey || "";
+    const r = el.getBoundingClientRect();
+    if (key && r.width > 0 && r.height > 0) {
+      visibleMap.set(key, r);
+    }
+  });
+  const payload: DockSlotSyncPayload[] = orderedSlots.value.map((slot) => {
+    const r = visibleMap.get(slot.account_id);
+    return {
+      account_id: slot.account_id,
+      pid: slot.pid || 0,
+      hwnd: slot.hwnd || 0,
+      label: slot.label || slot.account_id,
+      primary: isPrimary(slot.account_id),
+      visible: Boolean(r),
+      x: r ? Math.round(r.left) : 0,
+      y: r ? Math.round(r.top) : 0,
+      w: r ? Math.round(r.width) : 0,
+      h: r ? Math.round(r.height) : 0
+    };
+  });
+  if (animated && typeof window.__dockSyncSlotsAnimated === "function") {
+    window.__dockSyncSlotsAnimated(window.innerWidth, window.innerHeight, payload, focusPid);
+    return;
+  }
+  window.__dockSyncSlots?.(window.innerWidth, window.innerHeight, payload);
+}
+
 function scheduleSyncSlots() {
   if (syncRaf) cancelAnimationFrame(syncRaf);
   syncRaf = requestAnimationFrame(() => {
     syncRaf = 0;
-    const els = document.querySelectorAll<HTMLElement>(".slot-viewport[data-slot-pid]");
-    const visibleMap = new Map<string, DOMRect>();
-    els.forEach((el) => {
-      const key = el.dataset.slotKey || "";
-      const r = el.getBoundingClientRect();
-      if (key && r.width > 0 && r.height > 0) {
-        visibleMap.set(key, r);
-      }
-    });
-    const payload: DockSlotSyncPayload[] = orderedSlots.value.map((slot) => {
-      const r = visibleMap.get(slot.account_id);
-      return {
-        account_id: slot.account_id,
-        pid: slot.pid || 0,
-        hwnd: slot.hwnd || 0,
-        label: slot.label || slot.account_id,
-        primary: isPrimary(slot.account_id),
-        visible: Boolean(r),
-        x: r ? Math.round(r.left) : 0,
-        y: r ? Math.round(r.top) : 0,
-        w: r ? Math.round(r.width) : 0,
-        h: r ? Math.round(r.height) : 0
-      };
-    });
-    window.__dockSyncSlots?.(window.innerWidth, window.innerHeight, payload);
+    syncSlotsNow();
   });
 }
 
@@ -972,7 +983,7 @@ onMounted(() => {
     if (!pid || !byUser || !autoSwapFocus.value) return;
     const hit = orderedSlots.value.find((s) => s.pid === pid);
     if (hit && !isPrimary(hit.account_id)) {
-      promotePrimary(hit.account_id, false);
+      promotePrimary(hit.account_id, false, pid);
     }
   };
 
@@ -990,7 +1001,6 @@ onMounted(() => {
 onUnmounted(() => {
   splitCleanup?.();
   if (motionClearTimer) clearTimeout(motionClearTimer);
-  if (promoteResyncTimer) clearTimeout(promoteResyncTimer);
   if (syncRaf) cancelAnimationFrame(syncRaf);
   if (pollTimer) clearInterval(pollTimer);
   resizeObs?.disconnect();
@@ -1284,13 +1294,14 @@ onUnmounted(() => {
                   :zone-badge="t('dock.zoneAuxLabel', { n: topSlots.length + i + 1 })"
                   :edit-mode="editMode"
                   :primary="isPrimary(slot.account_id)"
-                  :can-promote="preset !== 'grid'"
+                  :active="Boolean(slot.pid && slot.pid === activePid)"
+                  :can-promote="canPromoteSlots"
                   :can-detach="orderedSlots.length > 1"
                   :busy="actionBusy"
                   :show-snapshot="(inMotion || mergeMenuOpen) && Boolean(snapshotUrl(slot))"
                   :snapshot-src="snapshotUrl(slot)"
                   @focus="onSlotHeaderClick"
-                  @promote="promotePrimary"
+                  @promote="(key) => promotePrimary(key, true)"
                   @detach="detachSlot"
                   @close-game="closeSlotGame"
                 />
