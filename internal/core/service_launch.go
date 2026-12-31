@@ -265,6 +265,28 @@ func (s *Service) LaunchAccountsWithOptions(ctx context.Context, opts LaunchOpti
 
 	insts, lErr := s.runtime.LaunchBatch(ctx, readySpecs)
 	if lErr == nil && len(insts) > 0 {
+		// 若批次中途触发多开连续失败熔断，将未继续拉起的剩余账号记入 skipped 以便前端清晰提示。
+		if len(insts) < len(readySpecs) {
+			launchedSet := make(map[string]bool, len(insts))
+			for _, inst := range insts {
+				if inst != nil {
+					launchedSet[inst.InstanceID] = true
+				}
+			}
+			for _, sp := range readySpecs {
+				if !launchedSet[sp.InstanceID] {
+					lbl := sp.Label
+					if lbl == "" {
+						lbl = sp.InstanceID
+					}
+					skipped = append(skipped, LaunchSkipped{
+						ID:     sp.InstanceID,
+						Label:  lbl,
+						Reason: "launch_breaker",
+					})
+				}
+			}
+		}
 		if !opts.SuppressAutoArrange && (len(insts) > 1 || opts.LayoutMode != "") {
 			mode := opts.LayoutMode
 			if mode == "" {
@@ -316,11 +338,13 @@ func (s *Service) dedupeLaunchIDs(rawIDs []string, steamSt win.SteamStatus) ([]s
 	}
 
 	activeSteamID := strings.TrimSpace(steamSt.SteamID64)
+	runningByID := make(map[string]runtime.Instance)
 	runningSteamCurrent := false
 	runningMatchCurrentSteamLabel := ""
 	runningMatchCurrentSteamID := ""
 	if s.runtime != nil {
 		for _, inst := range s.runtime.List() {
+			runningByID[inst.InstanceID] = inst
 			if inst.InstanceID == CurrentSteamAccountID {
 				runningSteamCurrent = true
 			} else if activeSteamID != "" {
@@ -347,6 +371,28 @@ func (s *Service) dedupeLaunchIDs(rawIDs []string, steamSt win.SteamStatus) ([]s
 			continue
 		}
 		seenID[id] = true
+
+		if inst, running := runningByID[id]; running {
+			lbl := inst.Label
+			if lbl == "" {
+				if id == CurrentSteamAccountID {
+					lbl = "Steam"
+				} else if acc, ok := accByID[id]; ok {
+					lbl = acc.Label
+				} else {
+					lbl = id
+				}
+			}
+			win.Logf("[launch] 运行中追加：跳过已在运行的账号 %s", lbl)
+			skipped = append(skipped, LaunchSkipped{
+				ID:        id,
+				Label:     lbl,
+				Reason:    "already_running",
+				KeptID:    id,
+				KeptLabel: lbl,
+			})
+			continue
+		}
 
 		if id == CurrentSteamAccountID {
 			if runningMatchCurrentSteamID != "" {
@@ -441,6 +487,15 @@ func (s *Service) dedupeLaunchIDs(rawIDs []string, steamSt win.SteamStatus) ([]s
 	if len(kept) == 0 && len(skipped) > 0 {
 		sk := skipped[0]
 		switch sk.Reason {
+		case "already_running":
+			if len(skipped) == 1 {
+				return nil, skipped, fmt.Errorf("账号「%s」已在运行中", sk.Label)
+			}
+			names := make([]string, 0, len(skipped))
+			for _, item := range skipped {
+				names = append(names, item.Label)
+			}
+			return nil, skipped, fmt.Errorf("所选账号均已在运行中（%s）", strings.Join(names, "、"))
 		case "running_current_steam":
 			return nil, skipped, fmt.Errorf("账号「%s」与正在运行的当前 Steam 客户端为同一账号，已阻止重复启动以防顶号", sk.Label)
 		case "running_same_steam":
@@ -540,23 +595,24 @@ func (s *Service) buildBaseSpec(id, label string, cfg Config, mirrorRoot string,
 		}
 	}
 	return &runtime.LaunchSpec{
-		InstanceID:  id,
-		Label:       label,
-		GameDir:     cfg.GameDir,
-		MirrorDir:   mirrorSlotDir(mirrorRoot, id),
-		Channel:     string(ch),
-		SteamFree:   steamFree,
-		SkipHook:    skipHook,
-		PinPCores:   cfg.PinPCores,
-		QualityMode: qMode,
-		QualityFps:  qFps,
-		DisplayMode: dMode,
-		AutoEnter:   &autoEnt,
-		ProxyURL:    proxy,
-		Env:         env,
-		MaskTitle:   cfg.MaskTitles,
-		Locale:      cfg.Locale,
-		SteamLang:   cfg.SteamGameLang,
+		InstanceID:        id,
+		Label:             label,
+		GameDir:           cfg.GameDir,
+		MirrorDir:         mirrorSlotDir(mirrorRoot, id),
+		Channel:           string(ch),
+		SteamFree:         steamFree,
+		SkipHook:          skipHook,
+		LaunchStagger:     cfg.LaunchStagger(),
+		MaxLaunchFailures: cfg.MaxConsecutiveLaunchFailures(),
+		QualityMode:       qMode,
+		QualityFps:        qFps,
+		DisplayMode:       dMode,
+		AutoEnter:         &autoEnt,
+		ProxyURL:          proxy,
+		Env:               env,
+		MaskTitle:         cfg.MaskTitles,
+		Locale:            cfg.Locale,
+		SteamLang:         cfg.SteamGameLang,
 	}
 }
 

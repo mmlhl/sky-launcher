@@ -1,4 +1,4 @@
-// @summary 单开与并发冷启动多开调度管理器（含进程接管、P 核绑定与退出镜像清理）
+// @summary 单开与平滑错峰多开调度管理器（含启动期标题守卫、进程接管与退出镜像清理）
 package runtime
 
 import (
@@ -16,13 +16,15 @@ import (
 	"sky-launcher/internal/platform/win"
 )
 
-// Manager 管理已拉起的游戏实例与并发冷启动。
+// Manager 管理已拉起的游戏实例与平滑错峰多开调度。
 type Manager struct {
 	stubCacheDir  string
 	mu            sync.Mutex
 	instances     map[string]Instance
 	mirrors       map[string]string
 	cancels       map[string]context.CancelFunc
+	maskTitles    map[uint32]bool
+	breaker       *launchCircuitBreaker
 	onTgcUUID     func(instanceID, uuid string)
 	arrangeSeq    atomic.Uint64
 	watcherActive bool
@@ -35,7 +37,24 @@ func NewManager(stubCacheDir string) *Manager {
 		instances:    make(map[string]Instance),
 		mirrors:      make(map[string]string),
 		cancels:      make(map[string]context.CancelFunc),
+		maskTitles:   make(map[uint32]bool),
+		breaker:      newLaunchCircuitBreaker(),
 	}
+}
+
+// titleForPID 为已有运行中实例提供受保护的窗口标题（供标题守卫在启动前同步清扫默认标题）。
+func (m *Manager) titleForPID(pid uint32) string {
+	if pid == 0 {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, inst := range m.instances {
+		if inst.PID == pid {
+			return FormatWindowTitle(inst.Label, m.maskTitles[pid])
+		}
+	}
+	return ""
 }
 
 // SetOnTgcUUID 注册后台登录完成后回写 TGC UUID 的回调。
@@ -54,12 +73,27 @@ func (m *Manager) Launch(ctx context.Context, spec LaunchSpec) (*Instance, error
 	return list[0], nil
 }
 
-// LaunchBatch 预先制备全部镜像与画质设置后并发冷启动所有实例。
+// LaunchBatch 预先制备全部镜像与画质设置后，结合启动期标题守卫与平滑错峰顺序拉起实例。
 func (m *Manager) LaunchBatch(ctx context.Context, specs []LaunchSpec) ([]*Instance, error) {
 	if len(specs) == 0 {
 		return nil, nil
 	}
+	limit := NormalizeMaxLaunchFailures(specs[0].MaxLaunchFailures)
 	m.mu.Lock()
+	liveCount := 0
+	for id, cur := range m.instances {
+		if win.IsProcessAlive(cur.PID) {
+			liveCount++
+		} else {
+			delete(m.instances, id)
+			delete(m.maskTitles, cur.PID)
+			win.ForgetSkyWindowTitle(cur.PID)
+			if cancel, ok := m.cancels[id]; ok {
+				cancel()
+				delete(m.cancels, id)
+			}
+		}
+	}
 	for _, sp := range specs {
 		if cur, ok := m.instances[sp.InstanceID]; ok && win.IsProcessAlive(cur.PID) {
 			m.mu.Unlock()
@@ -67,6 +101,12 @@ func (m *Manager) LaunchBatch(ctx context.Context, specs []LaunchSpec) ([]*Insta
 		}
 	}
 	m.mu.Unlock()
+
+	if liveCount == 0 {
+		m.breaker.Reset()
+	} else if err := m.breaker.Check(liveCount, limit); err != nil {
+		return nil, err
+	}
 
 	type prepared struct {
 		spec    LaunchSpec
@@ -128,8 +168,46 @@ func (m *Manager) LaunchBatch(ctx context.Context, specs []LaunchSpec) ([]*Insta
 		pid  uint32
 		inst Instance
 	}
+	stagger := preps[0].spec.LaunchStagger
+	if stagger < 0 {
+		stagger = 0
+	}
+	if len(preps) > 1 && stagger > 0 {
+		win.Logf("[runtime] 多开：按 %v 平滑错峰顺序拉起 %d 个客户端", stagger, len(preps))
+	}
+
 	started := make([]launched, 0, len(preps))
+	var breakerErr error
 	for idx, p := range preps {
+		if idx > 0 && stagger > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(stagger):
+			}
+		}
+		if idx > 0 && limit > 0 {
+			// 检查本批前序刚拉起的进程是否已提前闪退，计入连续启动失败并在达到阈值时立即熔断。
+			for _, prev := range started {
+				if !win.IsProcessAlive(prev.pid) {
+					m.breaker.RecordFailure(prev.pid, "游戏进程在启动期提前退出")
+				}
+			}
+			curLive := m.countLiveInstances()
+			if curLive > 0 {
+				if bErr := m.breaker.Check(curLive, limit); bErr != nil {
+					breakerErr = bErr
+					win.Logf("[runtime] 多开熔断：已拉起 %d/%d 个，停止继续新开剩余 %d 个（%v）",
+						len(started), len(preps), len(preps)-idx, bErr)
+					break
+				}
+			}
+		}
+		// 拉起新 Sky.exe 前同步清扫桌面残留的默认标题 TgcMainWindow，解除 FindWindowW 单实例限制。
+		if n := win.EnsureAllSkyTitlesRenamed(m.titleForPID); n > 0 {
+			win.Logf("[runtime] 标题守卫：启动前已将 %d 个默认标题窗口改名，防止单实例拦截", n)
+		}
+
 		cmd := exec.Command(filepath.Join(p.spec.MirrorDir, "Sky.exe"))
 		cmd.Dir = p.spec.MirrorDir
 		cmd.Env = buildEnv(p.spec)
@@ -137,16 +215,25 @@ func (m *Manager) LaunchBatch(ctx context.Context, specs []LaunchSpec) ([]*Insta
 			CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP | 0x01000000,
 		}
 		if err := cmd.Start(); err != nil {
-			return nil, fmt.Errorf("启动 Sky.exe 失败 (%s): %w", p.spec.InstanceID, err)
+			failCount := m.breaker.RecordFailure(0, "拉起 Sky.exe 失败")
+			win.Logf("[runtime] 启动 Sky.exe 失败 (%s, 连续失败 %d 次): %v", p.spec.InstanceID, failCount, err)
+			if len(preps) == 1 {
+				return nil, fmt.Errorf("启动 Sky.exe 失败 (%s): %w", p.spec.InstanceID, err)
+			}
+			if limit > 0 && failCount >= limit {
+				breakerErr = fmt.Errorf("已连续 %d 次启动失败（拉起 Sky.exe 失败），已停止继续新开剩余账号", failCount)
+				break
+			}
+			continue
 		}
 		pid := uint32(cmd.Process.Pid)
 		_ = cmd.Process.Release()
-		PinStartupPCores(pid, len(preps), idx, p.spec.PinPCores)
 
 		lbl := p.spec.Label
 		if lbl == "" {
 			lbl = p.spec.InstanceID
 		}
+		title := FormatWindowTitle(lbl, p.spec.MaskTitle)
 		inst := Instance{
 			InstanceID: p.spec.InstanceID,
 			Label:      lbl,
@@ -156,8 +243,16 @@ func (m *Manager) LaunchBatch(ctx context.Context, specs []LaunchSpec) ([]*Insta
 			UsedStub:   p.spec.SteamFree,
 			StartedAt:  time.Now(),
 		}
-		m.saveInstance(inst, p.spec.MirrorDir)
+		m.saveInstance(inst, p.spec.MirrorDir, p.spec.MaskTitle)
+		// 仅在启动期按需盯住该 PID 的 TgcMainWindow，建窗改名后立即退出协程（运行期零常驻开销）。
+		win.WatchSkyWindowTitleOnce(pid, title)
 		started = append(started, launched{prep: p, pid: pid, inst: inst})
+	}
+	if len(started) == 0 {
+		if breakerErr != nil {
+			return nil, breakerErr
+		}
+		return nil, fmt.Errorf("启动 Sky.exe 失败：未能拉起任何游戏进程")
 	}
 	m.ensureMirrorWatcher()
 
@@ -199,7 +294,24 @@ func (m *Manager) LaunchBatch(ctx context.Context, specs []LaunchSpec) ([]*Insta
 			} else {
 				res, err = waitAndInstallEarlyHook(runCtx, it.pid, it.prep.logPath, title, autoEnter, it.prep.rvaSer, it.prep.rvaVtbl, it.prep.chEnum, it.prep.spec, onHWND)
 			}
-			if runCtx.Err() != nil || !win.IsProcessAlive(it.pid) {
+			if runCtx.Err() != nil {
+				return
+			}
+			if !win.IsProcessAlive(it.pid) {
+				reason := "游戏进程在启动期提前退出"
+				if err != nil {
+					reason = err.Error()
+				}
+				n := m.breaker.RecordFailure(it.pid, reason)
+				win.ForgetSkyWindowTitle(it.pid)
+				m.mu.Lock()
+				if cur, ok := m.instances[it.inst.InstanceID]; ok && cur.PID == it.pid {
+					delete(m.instances, it.inst.InstanceID)
+					delete(m.maskTitles, it.pid)
+				}
+				m.mu.Unlock()
+				win.Logf("[runtime] 实例 %s (pid=%d) 启动期提前退出（连续失败 %d 次）: %s",
+					it.inst.Label, it.pid, n, reason)
 				return
 			}
 			m.mu.Lock()
@@ -215,6 +327,7 @@ func (m *Manager) LaunchBatch(ctx context.Context, specs []LaunchSpec) ([]*Insta
 			cur.TgcUUID = res.TgcUUID
 			if err != nil {
 				cur.Status = "error: " + err.Error()
+				m.breaker.RecordFailure(it.pid, err.Error())
 			} else {
 				cur.SteamClientLoaded = res.SteamClientLoaded
 				cur.HookCount = res.HookCount
@@ -226,6 +339,7 @@ func (m *Manager) LaunchBatch(ctx context.Context, specs []LaunchSpec) ([]*Insta
 				} else {
 					cur.Status = "hooked"
 				}
+				m.breaker.RecordSuccess()
 			}
 			m.instances[it.inst.InstanceID] = cur
 			cb := m.onTgcUUID
@@ -247,6 +361,8 @@ func (m *Manager) List() []Instance {
 	for id, inst := range m.instances {
 		if !win.IsProcessAlive(inst.PID) {
 			delete(m.instances, id)
+			delete(m.maskTitles, inst.PID)
+			win.ForgetSkyWindowTitle(inst.PID)
 			if cancel, ok := m.cancels[id]; ok {
 				cancel()
 				delete(m.cancels, id)
@@ -254,6 +370,9 @@ func (m *Manager) List() []Instance {
 			continue
 		}
 		out = append(out, inst)
+	}
+	if len(out) == 0 {
+		m.breaker.Reset()
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].StartedAt.Equal(out[j].StartedAt) {
@@ -264,20 +383,37 @@ func (m *Manager) List() []Instance {
 	return out
 }
 
-// Stop 立即取消后台等待并停止指定实例。
+func (m *Manager) countLiveInstances() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, inst := range m.instances {
+		if win.IsProcessAlive(inst.PID) {
+			n++
+		}
+	}
+	return n
+}
+
+// Stop 立即取消后台等待并停止指定实例（释放资源后同步解除多开熔断）。
 func (m *Manager) Stop(_ context.Context, instanceID string) error {
 	m.mu.Lock()
 	inst, ok := m.instances[instanceID]
 	cancel := m.cancels[instanceID]
 	delete(m.cancels, instanceID)
 	delete(m.instances, instanceID)
+	if ok {
+		delete(m.maskTitles, inst.PID)
+	}
 	m.mu.Unlock()
+	m.breaker.Reset()
 	if cancel != nil {
 		cancel()
 	}
 	if !ok {
 		return nil
 	}
+	win.ForgetSkyWindowTitle(inst.PID)
 	return win.StopProcess(inst.PID)
 }
 
@@ -298,10 +434,13 @@ func (m *Manager) clearCancel(id string, pid uint32) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) saveInstance(inst Instance, mirrorDir string) {
+func (m *Manager) saveInstance(inst Instance, mirrorDir string, maskTitle bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.instances[inst.InstanceID] = inst
+	if inst.PID != 0 {
+		m.maskTitles[inst.PID] = maskTitle
+	}
 	if mirrorDir != "" {
 		m.mirrors[inst.InstanceID] = mirrorDir
 	}

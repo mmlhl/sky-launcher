@@ -109,6 +109,7 @@ func (m *Manager) Recover(mirrorRoot string, knownLabels map[string]string, mask
 		}
 		m.instances[id] = inst
 		m.mirrors[id] = cleanDir
+		m.maskTitles[w.PID] = mask
 		trackedPID[w.PID] = true
 		recovered = append(recovered, inst)
 		updates = append(updates, titleUpdate{
@@ -141,8 +142,11 @@ func (m *Manager) UpdateWindowTitles(mask bool) {
 	for id, inst := range m.instances {
 		if !win.IsProcessAlive(inst.PID) {
 			delete(m.instances, id)
+			delete(m.maskTitles, inst.PID)
+			win.ForgetSkyWindowTitle(inst.PID)
 			continue
 		}
+		m.maskTitles[inst.PID] = mask
 		targets = append(targets, target{
 			id:    id,
 			pid:   inst.PID,
@@ -229,6 +233,8 @@ func (m *Manager) arrangeNow(mode string, cols, rows int, smallWin bool, minW, m
 	for id, inst := range m.instances {
 		if !win.IsProcessAlive(inst.PID) {
 			delete(m.instances, id)
+			delete(m.maskTitles, inst.PID)
+			win.ForgetSkyWindowTitle(inst.PID)
 			continue
 		}
 		targets = append(targets, target{
@@ -436,10 +442,10 @@ func (m *Manager) ArrangeByRectsWhenReady(targets map[string]win.WindowRect, zOr
 func (m *Manager) arrangeByRectsNow(targets map[string]win.WindowRect, zOrder map[string]int, minW, minH int) int {
 	alive := m.List()
 	type item struct {
-		hwnd   uintptr
-		z      int
-		order  int
-		rect   win.WindowRect
+		hwnd  uintptr
+		z     int
+		order int
+		rect  win.WindowRect
 	}
 	items := make([]item, 0, len(alive))
 	for idx, inst := range alive {

@@ -162,6 +162,7 @@ func main() {
 	svc.RecoverRunningInstances()
 	svc.StartRuntimeTools()
 	defer svc.CloseRuntimeTools()
+	defer win.StopTitleGuard()
 
 	application := core.New(core.Options{Auth: reg, Runtime: rt, Tunnel: tun})
 	if err := application.Start(ctx); err != nil {

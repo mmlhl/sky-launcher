@@ -35,7 +35,9 @@
     "steamFreeBadge": "Steam-Free",
     "sameAsCurrentBadge": "Same as Local Steam",
     "sameAsCurrentHint": "Matches the currently signed-in local Steam account; auto-deduplicated during multi-launch",
-    "dedupSkippedToast": "Auto-skipped duplicate account \"{skipped}\" (keeping \"{kept}\" to prevent kick-out)"
+    "dedupSkippedToast": "Auto-skipped duplicate account \"{skipped}\" (keeping \"{kept}\" to prevent kick-out)",
+    "alreadyRunningSkippedToast": "\"{skipped}\" is already running and was skipped",
+    "launchBreakerSkippedToast": "Multi-launch protection triggered after repeated failures; skipped launching \"{skipped}\""
   },
   "overview": {
     "gameStatus": "Game Dir",
@@ -185,8 +187,6 @@
     "steamGameLangAuto": "Auto (Follow Steam / System)",
     "steamGameLangNativeHint": "Native Steam mode active; applies to Steam-free mode only",
     "oauthProxyMoved": "OAuth login proxy is configured in the Network tab",
-    "pinPCores": "Pin P-Cores during multi-launch",
-    "pinPCoresDesc": "Prevents loading timeouts on hybrid CPUs; releases all cores after 30s",
     "dataDir": "Local Data Directory",
     "openLogs": "Open Logs",
     "clearCache": "Clear Cache",
@@ -226,7 +226,7 @@
   },
   "multiLaunch": {
     "title": "Multi-Launch Options",
-    "subtitle": "Launching {n} accounts simultaneously",
+    "subtitle": "Will smoothly launch {n} accounts in staggered order",
     "layoutLabel": "Window Layout",
     "previewLabel": "Screen Layout Preview",
     "fullscreenPreview": "Fullscreen Stack ({n} instances)",

@@ -227,6 +227,14 @@ function toggleCheck(id: string) {
 function notifySkippedLaunches(res?: LaunchResult) {
   if (!res?.skipped?.length) return;
   for (const sk of res.skipped) {
+    if (sk.reason === "already_running") {
+      toast.info(t("steam.alreadyRunningSkippedToast", { skipped: maskText(sk.label) }));
+      continue;
+    }
+    if (sk.reason === "launch_breaker") {
+      toast.error(t("steam.launchBreakerSkippedToast", { skipped: maskText(sk.label) }));
+      continue;
+    }
     toast.info(
       t("steam.dedupSkippedToast", {
         skipped: maskText(sk.label),

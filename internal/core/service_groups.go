@@ -189,33 +189,50 @@ func (s *Service) LaunchGroup(ctx context.Context, groupID string, skipFailed bo
 		s.runtime.ArrangeByRectsWhenReady(targets, zOrder, g.SmallWindow, minW, minH)
 	} else if g.Mode == GroupModeDock && len(g.Docks) > 0 && s.dockHub != nil {
 		dockGroup := g
+		dockInstances := append([]*runtime.Instance(nil), res.Instances...)
 		if len(res.Skipped) > 0 {
 			skippedSet := make(map[string]bool, len(res.Skipped))
+			runningSkipped := make(map[string]bool)
 			for _, sk := range res.Skipped {
-				skippedSet[sk.ID] = true
-			}
-			docksCopy := make([]DockContainer, 0, len(g.Docks))
-			for _, d := range g.Docks {
-				dc := d
-				dc.AccountIDs = make([]string, 0, len(d.AccountIDs))
-				for _, id := range d.AccountIDs {
-					if !skippedSet[id] {
-						dc.AccountIDs = append(dc.AccountIDs, id)
-					}
-				}
-				dc.PrimaryKeys = make([]string, 0, len(d.PrimaryKeys))
-				for _, id := range d.PrimaryKeys {
-					if !skippedSet[id] {
-						dc.PrimaryKeys = append(dc.PrimaryKeys, id)
-					}
-				}
-				if len(dc.AccountIDs) > 0 {
-					docksCopy = append(docksCopy, dc)
+				if sk.Reason == "already_running" {
+					runningSkipped[sk.ID] = true
+				} else {
+					skippedSet[sk.ID] = true
 				}
 			}
-			dockGroup.Docks = docksCopy
+			// 组员已在运行时不剔除出容器，直接将现存运行实例一并纳入容器管理。
+			if len(runningSkipped) > 0 && s.runtime != nil {
+				for _, inst := range s.runtime.List() {
+					if runningSkipped[inst.InstanceID] {
+						cp := inst
+						dockInstances = append(dockInstances, &cp)
+					}
+				}
+			}
+			if len(skippedSet) > 0 {
+				docksCopy := make([]DockContainer, 0, len(g.Docks))
+				for _, d := range g.Docks {
+					dc := d
+					dc.AccountIDs = make([]string, 0, len(d.AccountIDs))
+					for _, id := range d.AccountIDs {
+						if !skippedSet[id] {
+							dc.AccountIDs = append(dc.AccountIDs, id)
+						}
+					}
+					dc.PrimaryKeys = make([]string, 0, len(d.PrimaryKeys))
+					for _, id := range d.PrimaryKeys {
+						if !skippedSet[id] {
+							dc.PrimaryKeys = append(dc.PrimaryKeys, id)
+						}
+					}
+					if len(dc.AccountIDs) > 0 {
+						docksCopy = append(docksCopy, dc)
+					}
+				}
+				dockGroup.Docks = docksCopy
+			}
 		}
-		s.dockHub.RegisterFromGroup(dockGroup, res.Instances, mons)
+		s.dockHub.RegisterFromGroup(dockGroup, dockInstances, mons)
 	}
 
 	if g.AutoWall && !s.WallOpen() {

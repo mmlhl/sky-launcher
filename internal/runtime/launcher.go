@@ -10,27 +10,28 @@ import (
 
 // LaunchSpec 定义单实例启动所需参数（不反向依赖 auth 包）。
 type LaunchSpec struct {
-	InstanceID  string
-	Label       string
-	GameDir     string
-	MirrorDir   string
-	AppDataDir  string
-	Channel     string
-	PlayerID    string
-	Alias       string
-	Token       string
-	SteamFree   bool
-	SkipHook    bool
-	PinPCores   bool
-	QualityMode string
-	QualityFps  int
-	DisplayMode string
-	AutoEnter   *bool
-	ProxyURL    string
-	Env         map[string]string
-	MaskTitle   bool
-	Locale      string
-	SteamLang   string
+	InstanceID        string
+	Label             string
+	GameDir           string
+	MirrorDir         string
+	AppDataDir        string
+	Channel           string
+	PlayerID          string
+	Alias             string
+	Token             string
+	SteamFree         bool
+	SkipHook          bool
+	LaunchStagger     time.Duration
+	MaxLaunchFailures int
+	QualityMode       string
+	QualityFps        int
+	DisplayMode       string
+	AutoEnter         *bool
+	ProxyURL          string
+	Env               map[string]string
+	MaskTitle         bool
+	Locale            string
+	SteamLang         string
 }
 
 // Instance 表示一个已拉起的游戏进程运行摘要。
@@ -50,7 +51,7 @@ type Instance struct {
 	StartedAt         time.Time `json:"started_at"`
 }
 
-// Launcher 定义单开、同时冷启动多开、查询、接管与停止的标准契约。
+// Launcher 定义单开、平滑错峰多开、查询、接管与停止的标准契约。
 type Launcher interface {
 	Launch(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	LaunchBatch(ctx context.Context, specs []LaunchSpec) ([]*Instance, error)

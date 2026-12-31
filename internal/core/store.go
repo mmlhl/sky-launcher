@@ -25,6 +25,9 @@ const (
 	// CurrentAgreementVersion 表示当前要求确认的首次使用协议版本号。
 	CurrentAgreementVersion = 1
 
+	// defaultLaunchStagger 多开/启动组顺序拉起相邻客户端的默认错峰间隔（配合标题守卫摊平启动峰值）。
+	defaultLaunchStagger = 800 * time.Millisecond
+
 	cleanupWebViewMarker = ".cleanup_webview_on_exit"
 )
 
@@ -36,7 +39,8 @@ type Config struct {
 	SteamGameLang            string `json:"steam_game_lang,omitempty"`
 	OAuthProxy               string `json:"oauth_proxy"`
 	AutoFailover             bool   `json:"auto_failover"`
-	PinPCores                bool   `json:"pin_pcores"`
+	LaunchStaggerMs          int    `json:"launch_stagger_ms,omitempty"`
+	MaxLaunchFailures        int    `json:"max_launch_failures,omitempty"`
 	AutoEnter                bool   `json:"auto_enter"`
 	DefaultQualityMode       string `json:"default_quality_mode"`
 	DefaultQualityFps        int    `json:"default_quality_fps"`
@@ -77,6 +81,31 @@ type Config struct {
 	SameDriveOK              bool   `json:"same_drive_ok"`
 }
 
+// LaunchStagger 返回多开顺序拉起相邻客户端的平滑错峰间隔：
+// 0 = 默认 800ms；负数 = 0（关闭错峰）；正数钳制在 100ms~5000ms。
+func (c Config) LaunchStagger() time.Duration {
+	if c.LaunchStaggerMs < 0 {
+		return 0
+	}
+	if c.LaunchStaggerMs == 0 {
+		return defaultLaunchStagger
+	}
+	ms := c.LaunchStaggerMs
+	if ms < 100 {
+		ms = 100
+	}
+	if ms > 5000 {
+		ms = 5000
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// MaxConsecutiveLaunchFailures 返回多开连续启动失败熔断阈值：
+// 0 = 默认 3 次；负数 = 0（关闭）；正数钳制在 1~10 次。
+func (c Config) MaxConsecutiveLaunchFailures() int {
+	return runtime.NormalizeMaxLaunchFailures(c.MaxLaunchFailures)
+}
+
 // ConfigView 描述供控制面前端展示的全局配置视图（包含协议确认状态等派生字段）。
 type ConfigView struct {
 	Config
@@ -113,20 +142,20 @@ type DuplicateRef struct {
 
 // Account 描述单个游戏账号及其绑定的全部登录渠道（不含明文 token）。
 type Account struct {
-	ID              string           `json:"id"`
-	Label           string           `json:"label"`
-	Channel         auth.Channel     `json:"channel"`
-	TgcUUID         string           `json:"tgc_uuid,omitempty"`
-	Bindings        []ChannelBinding `json:"bindings"`
-	Duplicates      []DuplicateRef   `json:"duplicates,omitempty"`
-	CreatedAt       string           `json:"created_at,omitempty"`
-	LastLoginAt     string           `json:"last_login_at,omitempty"`
-	Tags            []string         `json:"tags,omitempty"`
-	QualityMode     string           `json:"quality_mode,omitempty"`
-	QualityFps      int              `json:"quality_fps,omitempty"`
-	DisplayMode     string           `json:"display_mode,omitempty"`
-	AutoEnterMode   string           `json:"auto_enter_mode,omitempty"`
-	LastError       string           `json:"last_error,omitempty"`
+	ID                  string           `json:"id"`
+	Label               string           `json:"label"`
+	Channel             auth.Channel     `json:"channel"`
+	TgcUUID             string           `json:"tgc_uuid,omitempty"`
+	Bindings            []ChannelBinding `json:"bindings"`
+	Duplicates          []DuplicateRef   `json:"duplicates,omitempty"`
+	CreatedAt           string           `json:"created_at,omitempty"`
+	LastLoginAt         string           `json:"last_login_at,omitempty"`
+	Tags                []string         `json:"tags,omitempty"`
+	QualityMode         string           `json:"quality_mode,omitempty"`
+	QualityFps          int              `json:"quality_fps,omitempty"`
+	DisplayMode         string           `json:"display_mode,omitempty"`
+	AutoEnterMode       string           `json:"auto_enter_mode,omitempty"`
+	LastError           string           `json:"last_error,omitempty"`
 	TokenValid          bool             `json:"token_valid"`
 	TokenValidUntil     string           `json:"token_valid_until,omitempty"`
 	SessionSaved        bool             `json:"session_saved"`
@@ -206,7 +235,6 @@ func (s *Store) loadConfigLocked() Config {
 		cfg.GameDir = win.DetectGlobalSkyDir()
 	}
 	if !cfg.Initialized {
-		cfg.PinPCores = true
 		cfg.AutoEnter = true
 		cfg.AutoFailover = true
 		cfg.Initialized = true

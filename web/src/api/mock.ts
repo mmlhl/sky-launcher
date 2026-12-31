@@ -36,7 +36,6 @@ const mockConfig: AppConfig = {
   mirror_root: "C:\\SkyMirrors",
   steam_mode: "auto",
   steam_game_lang: "",
-  pin_pcores: true,
   auto_enter: true,
   default_quality_mode: "",
   default_quality_fps: 0,

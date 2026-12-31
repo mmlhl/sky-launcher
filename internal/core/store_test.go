@@ -17,8 +17,17 @@ func TestStoreMultiChannelBindingsAndMerge(t *testing.T) {
 	}
 
 	defCfg, err := st.LoadConfig()
-	if err != nil || !defCfg.PinPCores || !defCfg.AutoEnter || !defCfg.AutoFailover {
+	if err != nil || !defCfg.AutoEnter || !defCfg.AutoFailover || defCfg.LaunchStagger() != defaultLaunchStagger {
 		t.Fatalf("LoadConfig 默认值异常: %+v err=%v", defCfg, err)
+	}
+	if got := (Config{LaunchStaggerMs: -1}).LaunchStagger(); got != 0 {
+		t.Fatalf("负错峰应关闭错峰返回 0, got=%v", got)
+	}
+	if got := (Config{LaunchStaggerMs: 50}).LaunchStagger(); got != 100*time.Millisecond {
+		t.Fatalf("过小错峰应钳制为 100ms, got=%v", got)
+	}
+	if got := (Config{LaunchStaggerMs: 9999}).LaunchStagger(); got != 5000*time.Millisecond {
+		t.Fatalf("过大错峰应钳制为 5000ms, got=%v", got)
 	}
 
 	// 1. OAuth + 云端 TgcProfile 建号：直接采用 TgcUUID 作为规范唯一 ID，并自动发现未授权的云端关联 Google

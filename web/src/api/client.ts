@@ -24,7 +24,8 @@ export interface AppConfig {
   mirror_root: string;
   steam_mode: "auto" | "native" | "stub";
   steam_game_lang?: string;
-  pin_pcores: boolean;
+  launch_stagger_ms?: number;
+  max_launch_failures?: number;
   auto_enter: boolean;
   default_quality_mode: string;
   default_quality_fps: number;

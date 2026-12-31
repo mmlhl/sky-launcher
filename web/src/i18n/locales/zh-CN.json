@@ -35,7 +35,9 @@
     "steamFreeBadge": "独立免 Steam",
     "sameAsCurrentBadge": "同当前 Steam",
     "sameAsCurrentHint": "与本机 Steam 客户端当前登录账号相同，多开将自动去重避免顶号",
-    "dedupSkippedToast": "已自动跳过重复同号「{skipped}」（保留「{kept}」避免顶号）"
+    "dedupSkippedToast": "已自动跳过重复同号「{skipped}」（保留「{kept}」避免顶号）",
+    "alreadyRunningSkippedToast": "「{skipped}」已在运行中，已自动跳过",
+    "launchBreakerSkippedToast": "多次启动失败已触发多开保护，已停止继续新开「{skipped}」"
   },
   "overview": {
     "gameStatus": "游戏目录",
@@ -185,8 +187,6 @@
     "steamGameLangAuto": "自动（跟随 Steam / 系统）",
     "steamGameLangNativeHint": "当前为仅原生 Steam 模式，此项仅在免 Steam 模式生效",
     "oauthProxyMoved": "登录代理地址已统一移至左侧「连接」页面配置",
-    "pinPCores": "多开启动期绑定性能核（P 核）",
-    "pinPCoresDesc": "在混合架构 CPU 上防止多开加载阶段超时掉线，30 秒后自动释放",
     "dataDir": "本地数据目录",
     "openLogs": "打开日志",
     "clearCache": "清理临时缓存",
@@ -226,7 +226,7 @@
   },
   "multiLaunch": {
     "title": "多开启动选项",
-    "subtitle": "将同时启动 {n} 个账号",
+    "subtitle": "将按平滑错峰顺序启动 {n} 个账号",
     "layoutLabel": "窗口排列方式",
     "previewLabel": "屏幕排布预览",
     "fullscreenPreview": "全屏叠放（{n} 个实例）",

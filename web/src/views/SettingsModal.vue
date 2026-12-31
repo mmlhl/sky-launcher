@@ -794,19 +794,6 @@ const shortcutBtnLabel = computed(() => {
 
                 <div class="srow">
                   <div class="srow-meta">
-                    <div class="srow-title">{{ t("settings.pinPCores") }}</div>
-                    <div class="srow-desc">{{ t("settings.pinPCoresDesc") }}</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    class="switch"
-                    :checked="Boolean(config?.pin_pcores)"
-                    @change="(e) => emit('save-patch', { pin_pcores: (e.target as HTMLInputElement).checked })"
-                  />
-                </div>
-
-                <div class="srow">
-                  <div class="srow-meta">
                     <div class="srow-title">{{ t("prefs.autoEnter") }}</div>
                   </div>
                   <input
