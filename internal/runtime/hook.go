@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"sky-launcher/internal/platform/win"
@@ -147,6 +148,9 @@ func waitNativeSteamLaunch(ctx context.Context, pid uint32, logPath, windowTitle
 	if hwnd != 0 && windowTitle != "" {
 		win.SetWindowTitle(hwnd, windowTitle)
 	}
+	if connected {
+		claimEnteredWindow(pid, hwnd)
+	}
 	steamLoaded := checkSteamClientLoaded(pid)
 	if hwnd != 0 && !connected && autoEnter {
 		playDeadline := time.Now().Add(30 * time.Second)
@@ -174,6 +178,9 @@ func waitNativeSteamLaunch(ctx context.Context, pid uint32, logPath, windowTitle
 				}
 			}
 		}
+	}
+	if connected {
+		claimEnteredWindow(pid, hwnd)
 	}
 	var tgcUUID string
 	if raw, err := os.ReadFile(logPath); err == nil {
@@ -223,6 +230,9 @@ func waitAndInstallEarlyHook(ctx context.Context, pid uint32, logPath, windowTit
 	hwnd, connected := waitTitleAndWindow(ctx, pid, logPath, onHWND)
 	if hwnd != 0 && windowTitle != "" {
 		win.SetWindowTitle(hwnd, windowTitle)
+	}
+	if connected {
+		claimEnteredWindow(pid, hwnd)
 	}
 	steamLoaded := checkSteamClientLoaded(pid)
 
@@ -291,6 +301,9 @@ func waitAndInstallEarlyHook(ctx context.Context, pid uint32, logPath, windowTit
 			loginErr = lErr
 		}
 	}
+	if connected {
+		claimEnteredWindow(pid, hwnd)
+	}
 
 	cnt := readRemoteU32(hProc, remotePage+uintptr(offCount))
 	var cleaned bool
@@ -308,6 +321,70 @@ func waitAndInstallEarlyHook(ctx context.Context, pid uint32, logPath, windowTit
 	}
 	win.Logf("[runtime] 流程结束 pid=%d connected=%v loginErr=%v hooks=%d cleaned=%v", pid, connected, loginErr, cnt, cleaned)
 	return hookResult{HWND: hwnd, SteamClientLoaded: steamLoaded, HookCount: cnt, HookCleaned: cleaned, Connected: connected, TgcUUID: tgcUUID}, nil
+}
+
+var (
+	autoEnterQueueMu   sync.Mutex
+	claimedPlayMu      sync.Mutex
+	claimedPlayWindows = make(map[uint32]uintptr) // pid -> hwnd（已进入游戏的受管进程窗口）
+)
+
+// claimEnteredWindow 记录已进入游戏（已 claim）的受管进程及其主窗口句柄。
+func claimEnteredWindow(pid uint32, hwnd uintptr) {
+	if pid == 0 {
+		return
+	}
+	claimedPlayMu.Lock()
+	if hwnd == 0 {
+		if cur := claimedPlayWindows[pid]; cur != 0 {
+			hwnd = cur
+		}
+	}
+	claimedPlayWindows[pid] = hwnd
+	claimedPlayMu.Unlock()
+}
+
+// notifyClaimedWindowsInactive 在排队点击当前窗口前，对其他已进入游戏的受管窗口补发失活通知，
+// 防止刚进大厅的后台窗口残留焦点锁定在 40ms 点击间隙把光标拽回其中心。
+func notifyClaimedWindowsInactive(excludePID uint32) {
+	claimedPlayMu.Lock()
+	if len(claimedPlayWindows) == 0 {
+		claimedPlayMu.Unlock()
+		return
+	}
+	type target struct {
+		pid  uint32
+		hwnd uintptr
+	}
+	targets := make([]target, 0, len(claimedPlayWindows))
+	for pid, hwnd := range claimedPlayWindows {
+		if pid == 0 || pid == excludePID {
+			continue
+		}
+		if !win.IsProcessAlive(pid) {
+			delete(claimedPlayWindows, pid)
+			continue
+		}
+		targets = append(targets, target{pid: pid, hwnd: hwnd})
+	}
+	claimedPlayMu.Unlock()
+
+	for _, t := range targets {
+		h := t.hwnd
+		if h == 0 {
+			h = win.FindLargestVisibleWindow(t.pid)
+			if h != 0 {
+				claimedPlayMu.Lock()
+				if _, ok := claimedPlayWindows[t.pid]; ok {
+					claimedPlayWindows[t.pid] = h
+				}
+				claimedPlayMu.Unlock()
+			}
+		}
+		if h != 0 {
+			win.NotifyInactive(h)
+		}
+	}
 }
 
 // autoClickPlayButton 在预算内尝试自动识别并点击登录界面的 Play 按钮，直到连接成功、触发切屏、回调要求停止或超时。
@@ -340,6 +417,9 @@ func autoClickPlayButton(ctx context.Context, pid uint32, hwnd uintptr, logPath 
 			return hwnd, false, false, nil
 		}
 		if conn, stop := checkDone(); stop {
+			if conn {
+				claimEnteredWindow(pid, hwnd)
+			}
 			return hwnd, conn, false, nil
 		}
 
@@ -353,7 +433,14 @@ func autoClickPlayButton(ctx context.Context, pid uint32, hwnd uintptr, logPath 
 			continue
 		}
 
+		autoEnterQueueMu.Lock()
+		notifyClaimedWindowsInactive(pid)
 		res := win.TryClickPlayButton(hwnd, pid, bounceFocus, 2*time.Second)
+		if res.Clicked && res.Gone {
+			claimEnteredWindow(pid, hwnd)
+		}
+		autoEnterQueueMu.Unlock()
+
 		if res.Clicked && res.Gone {
 			win.Logf("[runtime] 已自动点击 Play 按钮并切屏 pid=%d hwnd=0x%X bounce=%v", pid, hwnd, bounceFocus)
 			return hwnd, false, true, nil
@@ -365,6 +452,9 @@ func autoClickPlayButton(ctx context.Context, pid uint32, hwnd uintptr, logPath 
 			return hwnd, false, false, nil
 		}
 		if conn, stop := checkDone(); stop {
+			if conn {
+				claimEnteredWindow(pid, hwnd)
+			}
 			return hwnd, conn, false, nil
 		}
 

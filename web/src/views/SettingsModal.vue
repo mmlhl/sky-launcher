@@ -97,7 +97,7 @@ const creatingShortcut = ref(false);
 const resetting = ref(false);
 const minWDraft = ref(320);
 const minHDraft = ref(180);
-const mouseMinDraft = ref(10);
+const mouseMinDraft = ref(3);
 const idleCpuDraft = ref(0);
 const idleTrimDraft = ref(0);
 
@@ -115,7 +115,7 @@ watch(
   ([, minW, minH, mouseMin, cpuCap, trimSec]) => {
     minWDraft.value = minW && minW > 0 ? minW : 320;
     minHDraft.value = minH && minH > 0 ? minH : 180;
-    mouseMinDraft.value = mouseMin && mouseMin > 0 ? clampInt(mouseMin, 1, 60, 10) : 10;
+    mouseMinDraft.value = mouseMin && mouseMin > 0 ? clampInt(mouseMin, 1, 60, 3) : 3;
     idleCpuDraft.value = cpuCap && cpuCap > 0 ? clampInt(cpuCap, 15, 100, 35) : 0;
     idleTrimDraft.value = trimSec && trimSec > 0 ? clampInt(trimSec, 30, 600, 120) : 0;
   },
@@ -143,10 +143,35 @@ function commitMinSize() {
   emit("save-patch", { small_window_min_w: w, small_window_min_h: h });
 }
 
-function commitMouseArbiterMin() {
-  const mins = clampInt(mouseMinDraft.value, 1, 60, 10);
+const mouseGuardMode = computed<"login" | "always" | "off">(() => {
+  if (!props.config?.mouse_arbiter) return "off";
+  return (props.config?.mouse_arbiter_min ?? 3) < 0 ? "always" : "login";
+});
+
+const mouseGuardDesc = computed(() => {
+  if (mouseGuardMode.value === "off") return t("settings.mouseGuardDescOff");
+  if (mouseGuardMode.value === "always") return t("settings.mouseGuardDescAlways");
+  return t("settings.mouseGuardDescLogin", { min: mouseMinDraft.value });
+});
+
+function selectMouseGuardMode(mode: "login" | "always" | "off") {
+  if (mode === "off") {
+    emit("save-patch", { mouse_arbiter: false });
+    return;
+  }
+  if (mode === "always") {
+    emit("save-patch", { mouse_arbiter: true, mouse_arbiter_min: -1 });
+    return;
+  }
+  const mins = clampInt(mouseMinDraft.value, 1, 60, 3);
   mouseMinDraft.value = mins;
-  emit("save-patch", { mouse_arbiter_min: mins });
+  emit("save-patch", { mouse_arbiter: true, mouse_arbiter_min: mins });
+}
+
+function commitMouseArbiterMin() {
+  const mins = clampInt(mouseMinDraft.value, 1, 60, 3);
+  mouseMinDraft.value = mins;
+  emit("save-patch", { mouse_arbiter: true, mouse_arbiter_min: mins });
 }
 
 function commitIdlePowerParams() {
@@ -931,14 +956,34 @@ const shortcutBtnLabel = computed(() => {
                   </div>
                 </div>
 
-                <div class="srow">
+                <div class="srow srow-wrap">
                   <div class="srow-meta">
                     <div class="srow-title">{{ t("settings.mouseArbiter") }}</div>
-                    <div class="srow-desc">{{ t("settings.mouseArbiterDesc") }}</div>
+                    <div class="srow-desc">{{ mouseGuardDesc }}</div>
                   </div>
                   <div class="srow-ctrl">
-                    <label v-if="config?.mouse_arbiter" class="dim-field">
-                      <span>{{ t("settings.mouseArbiterMin") }}</span>
+                    <div class="segs">
+                      <button type="button" :class="{ on: mouseGuardMode === 'login' }" @click="selectMouseGuardMode('login')">
+                        {{ t("settings.mouseGuardModeLogin") }}
+                      </button>
+                      <button type="button" :class="{ on: mouseGuardMode === 'always' }" @click="selectMouseGuardMode('always')">
+                        {{ t("settings.mouseGuardModeAlways") }}
+                      </button>
+                      <button type="button" :class="{ on: mouseGuardMode === 'off' }" @click="selectMouseGuardMode('off')">
+                        {{ t("settings.mouseGuardModeOff") }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="mouseGuardMode === 'login'" class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">{{ t("settings.mouseArbiterMin") }}</div>
+                    <div class="srow-desc">{{ t("settings.mouseArbiterMinDesc") }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <label class="dim-field">
+                      <span>{{ t("settings.mouseGuardFallbackPrefix") }}</span>
                       <input
                         v-model.number="mouseMinDraft"
                         type="number"
@@ -950,12 +995,6 @@ const shortcutBtnLabel = computed(() => {
                       />
                       <span>{{ t("settings.mouseArbiterMinUnit") }}</span>
                     </label>
-                    <input
-                      type="checkbox"
-                      class="switch"
-                      :checked="Boolean(config?.mouse_arbiter)"
-                      @change="(e) => emit('save-patch', { mouse_arbiter: (e.target as HTMLInputElement).checked })"
-                    />
                   </div>
                 </div>
 

@@ -240,7 +240,7 @@ func (s *Service) LaunchGroup(ctx context.Context, groupID string, skipFailed bo
 			win.Logf("[groups] 自动开启监控墙失败: %v", wErr)
 		}
 	}
-	if len(res.Instances) > 1 && cfg.MouseArbiter && s.guard != nil {
+	if (len(res.Instances) > 1 || len(s.runtime.List()) > 1) && cfg.MouseArbiter && s.guard != nil {
 		s.guard.ArmMouseArbiter(cfg.MouseArbiterMin)
 	}
 	return res, nil

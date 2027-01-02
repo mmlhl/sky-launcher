@@ -11,10 +11,12 @@ import (
 	"sky-launcher/internal/platform/win"
 )
 
-// StartRuntimeTools 启动鼠标仲裁/后台节能守护器并注册 DWM 监控墙回调（幂等）。
+// StartRuntimeTools 启动鼠标守护/后台节能守护器并注册 DWM 监控墙回调（幂等）。
 func (s *Service) StartRuntimeTools() {
 	s.initWallHooks()
 	if s.guard != nil {
+		cfg := s.runtimeGuardConfig()
+		s.guard.SyncMouseGuardConfig(cfg.MouseArbiter, cfg.MouseArbiterMin)
 		s.guard.Start()
 	}
 }
@@ -118,7 +120,7 @@ func (s *Service) RefreshWall() {
 func (s *Service) runtimeGuardConfig() RuntimeGuardConfig {
 	cfg, err := s.store.LoadConfig()
 	if err != nil {
-		return RuntimeGuardConfig{MouseArbiterMin: 3}
+		return RuntimeGuardConfig{MouseArbiter: true, MouseArbiterMin: 3}
 	}
 	return RuntimeGuardConfig{
 		MouseArbiter:    cfg.MouseArbiter,

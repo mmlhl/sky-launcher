@@ -237,6 +237,8 @@ func (s *Store) loadConfigLocked() Config {
 	if !cfg.Initialized {
 		cfg.AutoEnter = true
 		cfg.AutoFailover = true
+		cfg.MouseArbiter = true
+		cfg.MouseArbiterMin = 3
 		cfg.Initialized = true
 	}
 	s.normalizeAndEnrichConfig(&cfg)
@@ -405,7 +407,9 @@ func (s *Store) normalizeAndEnrichConfig(cfg *Config) {
 	if cfg.RailWidth < 220 || cfg.RailWidth > 520 {
 		cfg.RailWidth = 264
 	}
-	if cfg.MouseArbiterMin <= 0 {
+	if cfg.MouseArbiterMin < 0 {
+		cfg.MouseArbiterMin = -1
+	} else if cfg.MouseArbiterMin == 0 {
 		cfg.MouseArbiterMin = 3
 	} else if cfg.MouseArbiterMin > 60 {
 		cfg.MouseArbiterMin = 60

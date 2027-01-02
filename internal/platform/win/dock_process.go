@@ -27,6 +27,26 @@ type WebDockSupervisor struct {
 	procs   map[string]*exec.Cmd
 }
 
+var (
+	dockProcRegistryMu sync.Mutex
+	dockProcRegistry   = map[*exec.Cmd]uint32{}
+)
+
+// IsWebDockProcessPID 判断指定 PID 是否属于当前托管中的任意 WebView2 容器子进程。
+func IsWebDockProcessPID(pid uint32) bool {
+	if pid == 0 {
+		return false
+	}
+	dockProcRegistryMu.Lock()
+	defer dockProcRegistryMu.Unlock()
+	for _, p := range dockProcRegistry {
+		if p == pid {
+			return true
+		}
+	}
+	return false
+}
+
 // NewWebDockSupervisor 创建容器子进程托管器；onExit 在任一子进程退出后收到对应 dockID。
 func NewWebDockSupervisor(exePath string, onExit func(dockID string)) *WebDockSupervisor {
 	return &WebDockSupervisor{
@@ -73,9 +93,17 @@ func (s *WebDockSupervisor) LaunchDock(spec WebDockSpec) error {
 	}
 	s.procs[spec.ID] = cmd
 	s.mu.Unlock()
+	if cmd.Process != nil && cmd.Process.Pid > 0 {
+		dockProcRegistryMu.Lock()
+		dockProcRegistry[cmd] = uint32(cmd.Process.Pid)
+		dockProcRegistryMu.Unlock()
+	}
 
 	go func(id string, c *exec.Cmd) {
 		_ = c.Wait()
+		dockProcRegistryMu.Lock()
+		delete(dockProcRegistry, c)
+		dockProcRegistryMu.Unlock()
 		s.mu.Lock()
 		wasCurrent := s.procs[id] == c
 		if wasCurrent {
@@ -101,8 +129,13 @@ func (s *WebDockSupervisor) CloseDock(id string) {
 	delete(s.procs, id)
 	s.mu.Unlock()
 
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
+	if cmd != nil {
+		dockProcRegistryMu.Lock()
+		delete(dockProcRegistry, cmd)
+		dockProcRegistryMu.Unlock()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 	}
 }
 
@@ -119,6 +152,11 @@ func (s *WebDockSupervisor) CloseAll() {
 	}
 	s.mu.Unlock()
 
+	dockProcRegistryMu.Lock()
+	for _, cmd := range cmds {
+		delete(dockProcRegistry, cmd)
+	}
+	dockProcRegistryMu.Unlock()
 	for _, cmd := range cmds {
 		if cmd != nil && cmd.Process != nil {
 			_ = cmd.Process.Kill()

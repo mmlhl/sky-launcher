@@ -361,7 +361,7 @@ func (rt *dockHostRuntime) syncSlotsAnimated(cssW, cssH float64, slots []WebDock
 	rt.swapTracks = freshTracks
 	rt.coverMode = true
 	rt.swapAnimating = true
-	rt.inInternalZSync = true
+	rt.inInternalZSync.Store(true)
 	rt.slots = newSlots
 	rt.byHwnd = newByHwnd
 	rt.lastWinX = container.left
@@ -386,10 +386,7 @@ func (rt *dockHostRuntime) syncSlotsAnimated(cssW, cssH float64, slots []WebDock
 	}
 	// 释放旧轮次的缩略图（新轮次已就位，切换瞬间无缝衔接）。
 	dockUnregisterSwapThumbs(staleTracks)
-
-	rt.mu.Lock()
-	rt.inInternalZSync = false
-	rt.mu.Unlock()
+	rt.inInternalZSync.Store(false)
 
 	// 后台静默把真实游戏窗口一次性缩放到目标位置（绝不压出屏外，保持 60fps 持续渲染）。
 	for _, sl := range newSlots {
@@ -491,12 +488,12 @@ func (rt *dockHostRuntime) runSwapAnimLoop(seq uint64, leadHwnd uintptr) {
 	}
 	rt.mu.Unlock()
 
-	rt.syncZOrderLead(leadHwnd, false)
+	rt.syncAttachedZOrder(leadHwnd, dockSyncRepairInPlace)
 	if leadHwnd != 0 && dockAlive(leadHwnd) {
 		fg, _, _ := procGetForegroundW.Call()
 		if fg == 0 || ownSet[fg] {
 			if fg != leadHwnd {
-				procSetForeground.Call(leadHwnd)
+				dockActivateGameWindow(leadHwnd)
 			}
 		}
 	}

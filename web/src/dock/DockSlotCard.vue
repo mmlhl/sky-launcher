@@ -96,9 +96,6 @@ const { t } = useI18n();
   overflow: hidden;
   transition: border-color 0.24s cubic-bezier(0.4, 0, 0.2, 1);
 }
-.slot-card.primary {
-  border-color: rgba(216, 180, 124, 0.2);
-}
 .slot-card.active {
   border-color: rgba(216, 180, 124, 0.48);
 }

@@ -83,6 +83,9 @@ func (s *Service) SaveConfig(c Config) (Config, error) {
 	if err != nil {
 		return saved, err
 	}
+	if s.guard != nil {
+		s.guard.SyncMouseGuardConfig(saved.MouseArbiter, saved.MouseArbiterMin)
+	}
 	s.runtime.UpdateWindowTitles(saved.MaskTitles)
 	s.resetWallLayoutCache(saved.DefaultLayoutMode)
 	s.RefreshWall()

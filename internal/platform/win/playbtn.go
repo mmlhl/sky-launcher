@@ -1,4 +1,4 @@
-// @summary 登录界面播放按钮视觉定位与防抢占自动点击（PrintWindow 抓图、5% 切屏判据与监控墙瞬时穿透）
+// @summary 登录界面播放按钮视觉定位与防抢占自动点击（PrintWindow 抓图、全连通块筛选、防误判切屏与监控墙瞬时穿透）
 package win
 
 import (
@@ -11,21 +11,18 @@ import (
 )
 
 const (
-	playBtnFirstClickGap       = 220 * time.Millisecond
-	playBtnSecondClickGap      = 90 * time.Millisecond
-	playBtnPollInterval        = 200 * time.Millisecond
-	playBtnChangeRatio         = 0.05
-	playBtnChangeDiffThreshold = 25
+	playBtnFirstClickGap          = 220 * time.Millisecond
+	playBtnSecondClickGap         = 90 * time.Millisecond
+	playBtnPollInterval           = 200 * time.Millisecond
+	playBtnLeftPanelChangeRatio   = 0.08
+	playBtnWholeScreenChangeRatio = 0.28
+	playBtnChangeDiffThreshold    = 25
 
-	// 预览区在整窗中的比例范围：覆盖国际服居中(50%)及国服偏右(52%~90%)的播放按钮位置。
+	// 预览区在整窗中的比例范围：覆盖国际服居中(50%)及国服偏右(52%~94%)的播放按钮位置。
 	playBtnRegionX0Ratio = 38
-	playBtnRegionX1Ratio = 90
+	playBtnRegionX1Ratio = 94
 	playBtnRegionY0Ratio = 32
 	playBtnRegionY1Ratio = 76
-
-	// 播放三角在自适应采样网格下的连通块尺寸与填充率约束。
-	playBtnBlobMinCells = 3
-	playBtnBlobMaxCells = 16
 
 	// 国际服纯白与暖白播放三角 RGB 阈值及 r-b 暖色调区间。
 	playBtnWhiteR   = 200
@@ -36,8 +33,8 @@ const (
 	playBtnPureMin  = 205
 	playBtnPureDiff = 24
 
-	// 外扩四周必须是深色按钮底（60 分位亮度上限）。
-	playBtnSurroundP60Max = 110
+	// 外扩四周必须是深色按钮底（60 分位感知亮度上限；日落/霞光场景下按钮底约 95~125，太阳/亮云 >= 205）。
+	playBtnSurroundP60Max = 145
 
 	playBtnMinWinW   = 160
 	playBtnMinWinH   = 90
@@ -142,7 +139,8 @@ func playBtnClickLocked(hwnd uintptr, pid uint32, bounceFocus bool, goneWindow t
 		return PlayButtonResult{}
 	}
 
-	// 点击前将窗口送到前台；若需要焦点弹跳则先切 Shell/桌面窗再切回目标窗口。
+	// 点击前解除可能残留的全局 ClipCursor 禁锢，并将窗口送到前台（需要时走焦点弹跳）。
+	ReleaseCursorClipIfRestricted()
 	playBtnActivateWindowFocus(hwnd, bounceFocus)
 
 	// 第 1 下：激活窗口并触发进入。
@@ -159,7 +157,7 @@ func playBtnClickLocked(hwnd uintptr, pid uint32, bounceFocus bool, goneWindow t
 		Logf("自动进入：%s 第 1 下后抓图失败，为安全不再盲点", playBtnWindowLabel(hwnd))
 		return PlayButtonResult{Found: true, Clicked: true}
 	}
-	if playBtnChanged(img, cur) {
+	if playBtnHasTransitioned(img, cur, x, y) {
 		Logf("自动进入：%s 第 1 下点击后画面已切换，进入游戏", playBtnWindowLabel(hwnd))
 		return PlayButtonResult{Found: true, Clicked: true, Gone: true}
 	}
@@ -168,7 +166,7 @@ func playBtnClickLocked(hwnd uintptr, pid uint32, bounceFocus bool, goneWindow t
 	SendSpaceKey(hwnd)
 	time.Sleep(playBtnFirstClickGap)
 	cur, ok = playBtnCapture(hwnd)
-	if ok && cur != nil && playBtnChanged(img, cur) {
+	if ok && cur != nil && playBtnHasTransitioned(img, cur, x, y) {
 		Logf("自动进入：%s 发送 Space 后画面已切换，进入游戏", playBtnWindowLabel(hwnd))
 		return PlayButtonResult{Found: true, Clicked: true, Gone: true}
 	}
@@ -188,12 +186,16 @@ func playBtnClickLocked(hwnd uintptr, pid uint32, bounceFocus bool, goneWindow t
 		Logf("自动进入：%s 第 2 下后抓图失败，为安全不再盲点", playBtnWindowLabel(hwnd))
 		return PlayButtonResult{Found: true, Clicked: true}
 	}
-	if playBtnChanged(img, cur) {
+	if playBtnHasTransitioned(img, cur, x, y) {
 		Logf("自动进入：%s 第 2 下点击后画面已切换，进入游戏", playBtnWindowLabel(hwnd))
 		return PlayButtonResult{Found: true, Clicked: true, Gone: true}
 	}
 
-	// 第 3 下：点完后立刻将光标移到窗口左上角 (12, 12)，避免悬停光晕污染后续截图比对。
+	// 第 3 下前若连点 2 下都无效且本轮尚未做过焦点弹跳，主动做一次焦点弹跳再点；
+	// 点完后立刻将光标移到窗口左上角 (12, 12)，避免悬停光晕污染后续截图比对。
+	if !bounceFocus {
+		playBtnActivateWindowFocus(hwnd, true)
+	}
 	playBtnMoveCursor(hwnd, x, y)
 	time.Sleep(playBtnSecondClickGap)
 	hit3, yielded3 := playBtnGuardedClick(hwnd, pid, x, y)
@@ -212,7 +214,7 @@ func playBtnClickLocked(hwnd uintptr, pid uint32, bounceFocus bool, goneWindow t
 		if !ok || cur == nil {
 			continue
 		}
-		if playBtnChanged(img, cur) {
+		if playBtnHasTransitioned(img, cur, x, y) {
 			Logf("自动进入：%s 第 3 下点击后画面已切换，进入游戏", playBtnWindowLabel(hwnd))
 			return PlayButtonResult{Found: true, Clicked: true, Gone: true}
 		}
@@ -308,7 +310,16 @@ func playBtnCaptureLocked(hwnd uintptr) (*playBtnImage, bool) {
 	return &playBtnImage{w: w, h: h, pix: out}, true
 }
 
-// playBtnLocate 在整窗画面中定位暖白播放三角并返回其质心（窗口坐标）。
+type playBtnComponent struct {
+	area       int
+	cx, cy     float64
+	minX, minY int
+	maxX, maxY int
+}
+
+// playBtnLocate 在整窗画面中定位暖白/纯白播放三角并返回其质心（窗口坐标）。
+// 遍历全部连通块（而非只看最大块），避免日落太阳/亮云比播放三角更大时误丢候选；
+// 尺寸判据换算为真实像素区间，避免小窗口（如 398×252、592×354）下 step=1 导致格数超上限漏检。
 func playBtnLocate(img *playBtnImage) (int, int, bool) {
 	if img == nil || img.w < playBtnMinWinW || img.h < playBtnMinWinH {
 		return 0, 0, false
@@ -356,40 +367,68 @@ func playBtnLocate(img *playBtnImage) (int, int, bool) {
 			}
 		}
 	}
-	if total < playBtnBlobMinCells {
+	if total < 4 {
 		return 0, 0, false
 	}
 
-	area, cx, cy, minX, minY, maxX, maxY, ok := playBtnLargestComponent(mask, sw, sh)
-	if !ok {
+	comps := playBtnCollectComponents(mask, sw, sh)
+	if len(comps) == 0 {
 		return 0, 0, false
 	}
 
-	bw := maxX - minX + 1
-	bh := maxY - minY + 1
-	if bw < playBtnBlobMinCells || bh < playBtnBlobMinCells ||
-		bw > playBtnBlobMaxCells || bh > playBtnBlobMaxCells {
-		return 0, 0, false
+	// 真实像素尺寸阈值：兼容极小副窗（游戏 UI 不再继续缩小，约 12~22px）与大主窗（约 refH 的 2.2%~6.5%）
+	minPx := refH * 18 / 1000
+	if minPx < 8 {
+		minPx = 8
 	}
-	fill := float64(area) / float64(bw*bh)
-	if fill < 0.4 || fill > 0.85 {
-		return 0, 0, false
+	maxPxW := refH * 75 / 1000
+	if maxPxW < 28 {
+		maxPxW = 28
+	}
+	maxPxH := refH * 85 / 1000
+	if maxPxH < 32 {
+		maxPxH = 32
 	}
 
 	pad := step * 3 / 2
-	if pad < 3 {
-		pad = 3
+	if pad < 5 {
+		pad = 5
 	}
-	if !playBtnDarkSurround(img, x0+minX*step, y0+minY*step,
-		x0+maxX*step, y0+maxY*step, pad) {
-		return 0, 0, false
+
+	// 按面积从大到小筛第一个同时满足尺寸、长宽比、填充率与深色按钮底的连通块
+	sort.Slice(comps, func(i, j int) bool { return comps[i].area > comps[j].area })
+	for _, c := range comps {
+		bw := c.maxX - c.minX + 1
+		bh := c.maxY - c.minY + 1
+		if bw < 3 || bh < 3 {
+			continue
+		}
+		pw := bw * step
+		ph := bh * step
+		if pw < minPx || ph < minPx || pw > maxPxW || ph > maxPxH {
+			continue
+		}
+		if pw*2 < ph || ph*2 < pw {
+			continue
+		}
+		fill := float64(c.area) / float64(bw*bh)
+		if fill < 0.38 || fill > 0.85 {
+			continue
+		}
+		if !playBtnDarkSurround(img, x0+c.minX*step, y0+c.minY*step,
+			x0+c.maxX*step, y0+c.maxY*step, pad) {
+			continue
+		}
+		return x0 + int(c.cx*float64(step)), y0 + int(c.cy*float64(step)), true
 	}
-	return x0 + int(cx*float64(step)), y0 + int(cy*float64(step)), true
+	return 0, 0, false
 }
 
-func playBtnLargestComponent(mask []bool, w, h int) (area int, cx, cy float64, minX, minY, maxX, maxY int, ok bool) {
+// playBtnCollectComponents 在二值掩膜上收集全部面积 >= 4 的 4 连通块（用栈避免递归爆栈）。
+func playBtnCollectComponents(mask []bool, w, h int) []playBtnComponent {
 	seen := make([]bool, len(mask))
 	stack := make([]int, 0, 64)
+	var out []playBtnComponent
 	for start := 0; start < len(mask); start++ {
 		if !mask[start] || seen[start] {
 			continue
@@ -435,31 +474,34 @@ func playBtnLargestComponent(mask []bool, w, h int) (area int, cx, cy float64, m
 				stack = append(stack, cur+w)
 			}
 		}
-		if a > area {
-			area = a
-			cx, cy = float64(sumX)/float64(a), float64(sumY)/float64(a)
-			minX, minY, maxX, maxY = lx, ly, hx, hy
-			ok = true
+		if a >= 4 {
+			out = append(out, playBtnComponent{
+				area: a,
+				cx:   float64(sumX) / float64(a),
+				cy:   float64(sumY) / float64(a),
+				minX: lx, minY: ly, maxX: hx, maxY: hy,
+			})
 		}
 	}
-	return
+	return out
 }
 
+// playBtnDarkSurround 检查外接框外扩一圈（不含三角内部亮像素）的感知亮度是否为深色按钮底，
+// 用来排除太阳、亮云、角色浅色块；用感知亮度替代 max(R,G,B) 以兼容暖红日落背景。
 func playBtnDarkSurround(img *playBtnImage, x0, y0, x1, y1, pad int) bool {
 	vx0, vy0 := playBtnClampInt(x0-pad, 0, img.w-1), playBtnClampInt(y0-pad, 0, img.h-1)
 	vx1, vy1 := playBtnClampInt(x1+pad, 0, img.w-1), playBtnClampInt(y1+pad, 0, img.h-1)
 	vals := make([]uint8, 0, (vx1-vx0+1)*(vy1-vy0+1))
 	for py := vy0; py <= vy1; py++ {
 		for px := vx0; px <= vx1; px++ {
+			// 跳过内框中心，重点衡量外圈按钮半透明暗底
+			if px >= x0 && px <= x1 && py >= y0 && py <= y1 {
+				continue
+			}
 			i := (py*img.w + px) * 4
-			m := img.pix[i]
-			if v := img.pix[i+1]; v > m {
-				m = v
-			}
-			if v := img.pix[i+2]; v > m {
-				m = v
-			}
-			vals = append(vals, m)
+			b, g, r := int(img.pix[i]), int(img.pix[i+1]), int(img.pix[i+2])
+			lum := (299*r + 587*g + 114*b) / 1000
+			vals = append(vals, uint8(lum))
 		}
 	}
 	if len(vals) == 0 {
@@ -512,6 +554,7 @@ func playBtnActivate(hwnd uintptr) {
 	procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, playBtnSwpNoMove|playBtnSwpNoSize|playBtnSwpShowWindow)
 	playBtnProcBringWindowToTop.Call(hwnd)
 	procSetForeground.Call(hwnd)
+	procSetFocus.Call(hwnd)
 	time.Sleep(120 * time.Millisecond)
 }
 
@@ -542,9 +585,11 @@ func playBtnMoveCursorOff(hwnd uintptr) {
 	playBtnMoveCursor(hwnd, 12, 12)
 }
 
+// playBtnClick 在窗口内 (x,y) 处点击左键：先悬停 40ms 让按钮响应悬停态，落下前再贴回一次坐标，防止后台窗口抢偏光标。
 func playBtnClick(hwnd uintptr, x, y int) {
 	playBtnMoveCursor(hwnd, x, y)
 	time.Sleep(40 * time.Millisecond)
+	playBtnMoveCursor(hwnd, x, y)
 	playBtnProcMouseEvent.Call(playBtnMouseEventLeftDown, 0, 0, 0, 0)
 	time.Sleep(40 * time.Millisecond)
 	playBtnProcMouseEvent.Call(playBtnMouseEventLeftUp, 0, 0, 0, 0)
@@ -603,41 +648,90 @@ func playBtnWindowFromPoint(x, y int) uintptr {
 	return h
 }
 
-func playBtnChanged(a, b *playBtnImage) bool {
+// playBtnRegionChangedRatio 计算两帧在指定子矩形内（像素绝对差 > 25）的变化比例。
+func playBtnRegionChangedRatio(a, b *playBtnImage, x0, y0, x1, y1 int) float64 {
 	if a == nil || b == nil || a.w != b.w || a.h != b.h {
-		return false
+		return 0
 	}
-	diff, total := 0, a.w*a.h
+	x0 = playBtnClampInt(x0, 0, a.w)
+	x1 = playBtnClampInt(x1, x0, a.w)
+	y0 = playBtnClampInt(y0, 0, a.h)
+	y1 = playBtnClampInt(y1, y0, a.h)
+	total := (x1 - x0) * (y1 - y0)
 	if total <= 0 {
-		return false
+		return 0
 	}
-	for i := 0; i < len(a.pix); i += 4 {
-		d := int(a.pix[i]) - int(b.pix[i])
-		if d < 0 {
-			d = -d
-		}
-		dn := int(a.pix[i+1]) - int(b.pix[i+1])
-		if dn < 0 {
-			dn = -dn
-		}
-		if dn > d {
-			d = dn
-		}
-		dr := int(a.pix[i+2]) - int(b.pix[i+2])
-		if dr < 0 {
-			dr = -dr
-		}
-		if dr > d {
-			d = dr
-		}
-		if d > playBtnChangeDiffThreshold {
-			diff++
-			if float64(diff)/float64(total) >= playBtnChangeRatio {
-				return true
+	diff := 0
+	for y := y0; y < y1; y++ {
+		row := y * a.w
+		for x := x0; x < x1; x++ {
+			i := (row + x) * 4
+			d := int(a.pix[i]) - int(b.pix[i])
+			if d < 0 {
+				d = -d
+			}
+			dn := int(a.pix[i+1]) - int(b.pix[i+1])
+			if dn < 0 {
+				dn = -dn
+			}
+			if dn > d {
+				d = dn
+			}
+			dr := int(a.pix[i+2]) - int(b.pix[i+2])
+			if dr < 0 {
+				dr = -dr
+			}
+			if dr > d {
+				d = dr
+			}
+			if d > playBtnChangeDiffThreshold {
+				diff++
 			}
 		}
 	}
-	return false
+	return float64(diff) / float64(total)
+}
+
+// playBtnLeftPanelChangedRatio 计算登录准备界面左侧静态公告栏区域（X: 2%~40%, Y: 0%~90%）的变化比例。
+func playBtnLeftPanelChangedRatio(a, b *playBtnImage) float64 {
+	if a == nil || b == nil {
+		return 0
+	}
+	return playBtnRegionChangedRatio(a, b, a.w*2/100, 0, a.w*40/100, a.h*90/100)
+}
+
+// playBtnHasTransitioned 判断点击前后画面是否真正离开了登录准备界面：
+//  1. 若 after 中同一位置附近依然能识别到播放三角，直接判 false（防止悬停白框或云层动画误判为已进入）；
+//  2. 否则要求左侧静态公告栏变化 >= 8%，或整屏变化 >= 28%，杜绝小窗口右侧 3D 云层飘动导致的 5% 误报。
+func playBtnHasTransitioned(before, after *playBtnImage, btnX, btnY int) bool {
+	if before == nil || after == nil || before.w != after.w || before.h != after.h {
+		return false
+	}
+	if ax, ay, ok := playBtnLocate(after); ok {
+		dx := ax - btnX
+		if dx < 0 {
+			dx = -dx
+		}
+		dy := ay - btnY
+		if dy < 0 {
+			dy = -dy
+		}
+		tolX := after.w / 10
+		if tolX < 24 {
+			tolX = 24
+		}
+		tolY := after.h / 10
+		if tolY < 24 {
+			tolY = 24
+		}
+		if dx <= tolX && dy <= tolY {
+			return false
+		}
+	}
+	if playBtnLeftPanelChangedRatio(before, after) >= playBtnLeftPanelChangeRatio {
+		return true
+	}
+	return playBtnRegionChangedRatio(before, after, 0, 0, before.w, before.h) >= playBtnWholeScreenChangeRatio
 }
 
 func playBtnWindowLabel(hwnd uintptr) string {
